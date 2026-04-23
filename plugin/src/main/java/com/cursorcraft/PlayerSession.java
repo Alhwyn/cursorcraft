@@ -4,10 +4,14 @@ import com.google.gson.JsonObject;
 import java.util.ArrayList;
 import java.util.List;
 import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.Nullable;
 
 /** Per-player agent UI + bridge state. */
 public final class PlayerSession {
+    private static final long API_KEY_VALIDATION_TIMEOUT_TICKS = 60L;
+    private static final String API_KEY_TIMEOUT_FALLBACK =
+            "§cUnable to load UI. Check configuration and try again.";
 
     private final CursorCraftPlugin plugin;
     private final Player player;
@@ -21,8 +25,10 @@ public final class PlayerSession {
     public volatile boolean hologramVisible = false;
     /** Set from sidecar {@code ready} / {@code keyOk} (matches Fabric Connect flow). */
     public volatile boolean sidecarKeyConfigured = false;
+    public volatile boolean apiKeyValidationPending = false;
     private final HologramPanel hologram = new HologramPanel(player);
     private @Nullable CursorMenu activeMenu;
+    private @Nullable BukkitTask apiKeyValidationTimeoutTask;
 
     public PlayerSession(CursorCraftPlugin plugin, Player player, BridgeClient bridge) {
         this.plugin = plugin;
@@ -54,6 +60,40 @@ public final class PlayerSession {
         return plugin;
     }
 
+    public synchronized void beginApiKeyValidation() {
+        apiKeyValidationPending = true;
+        if (apiKeyValidationTimeoutTask != null) {
+            apiKeyValidationTimeoutTask.cancel();
+            apiKeyValidationTimeoutTask = null;
+        }
+        apiKeyValidationTimeoutTask = plugin.getServer().getScheduler().runTaskLater(
+                plugin,
+                () -> {
+                    synchronized (PlayerSession.this) {
+                        if (!apiKeyValidationPending) return;
+                        apiKeyValidationPending = false;
+                        apiKeyValidationTimeoutTask = null;
+                    }
+                    if (!player.isOnline()) return;
+                    player.sendMessage(API_KEY_TIMEOUT_FALLBACK);
+                    CursorMenu menu = activeMenu;
+                    if (menu != null) menu.scheduleRefresh();
+                },
+                API_KEY_VALIDATION_TIMEOUT_TICKS);
+    }
+
+    public synchronized boolean isApiKeyValidationPending() {
+        return apiKeyValidationPending;
+    }
+
+    private synchronized void finishApiKeyValidation() {
+        apiKeyValidationPending = false;
+        if (apiKeyValidationTimeoutTask != null) {
+            apiKeyValidationTimeoutTask.cancel();
+            apiKeyValidationTimeoutTask = null;
+        }
+    }
+
     public void handleWire(JsonObject o) {
         if (!player.isOnline()) return;
         String type = o.has("type") ? o.get("type").getAsString() : "";
@@ -69,6 +109,7 @@ public final class PlayerSession {
                 if (menu != null) menu.scheduleRefresh();
             }
             case "keyOk" -> {
+                finishApiKeyValidation();
                 sidecarKeyConfigured = true;
                 player.sendMessage("§aCursorcraft: API key saved on agent.");
                 CursorMenu menu = activeMenu;
@@ -109,7 +150,12 @@ public final class PlayerSession {
                 player.sendMessage("§cCursorcraft: " + msg);
                 String code =
                         o.has("code") && !o.get("code").isJsonNull() ? o.get("code").getAsString() : "";
-                if ("missing_api_key".equals(code)) {
+                if ("missing_api_key".equals(code)
+                        || "invalid_key".equals(code)
+                        || "bad_key".equals(code)
+                        || "cursor_api_timeout".equals(code)
+                        || "cursor_api_network_error".equals(code)) {
+                    finishApiKeyValidation();
                     sidecarKeyConfigured = false;
                     CursorMenu menu = activeMenu;
                     if (menu != null) menu.scheduleRefresh();
@@ -125,6 +171,7 @@ public final class PlayerSession {
     }
 
     public void shutdown() {
+        finishApiKeyValidation();
         hologram.despawn();
         bridge.close();
     }

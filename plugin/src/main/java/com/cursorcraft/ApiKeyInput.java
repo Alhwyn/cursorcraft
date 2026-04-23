@@ -27,6 +27,7 @@ public final class ApiKeyInput {
                 .addRenameHandler(text -> {
                     if (text == null || text.isBlank()) return;
                     session.getBridge().sendSetApiKey(text.trim());
+                    session.beginApiKeyValidation();
                     player.sendMessage("§7Validating key with Cursor…");
                 })
                 .open(player);

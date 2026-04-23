@@ -1,7 +1,6 @@
 /**
  * Cursorcraft bridge: WebSocket to Bun; local SDK + Cloud v1 (send/stream) + v0 (list/lifecycle).
  */
-import { Agent } from "@cursor/february";
 import type { SDKAgent, SDKMessage } from "@cursor/february";
 import type { Run } from "@cursor/february";
 import { join } from "node:path";
@@ -93,6 +92,14 @@ type ClientMsg =
 const localAgents = new Map<string, SDKAgent>();
 const activeLocalRunByPlayer = new Map<string, Run>();
 const cloudAgentByPlayer = new Map<string, string>();
+let februaryModulePromise: Promise<typeof import("@cursor/february")> | null = null;
+
+function getFebruaryModule(): Promise<typeof import("@cursor/february")> {
+  if (!februaryModulePromise) {
+    februaryModulePromise = import("@cursor/february");
+  }
+  return februaryModulePromise;
+}
 
 function basicAuthHeader(apiKey: string): string {
   const token = Buffer.from(`${apiKey}:`, "utf8").toString("base64");
@@ -158,6 +165,17 @@ async function handleLocalSend(
   prompt: string,
   modelId: string,
 ) {
+  let Agent: (typeof import("@cursor/february"))["Agent"];
+  try {
+    ({ Agent } = await getFebruaryModule());
+  } catch (e) {
+    send(ws, {
+      type: "error",
+      code: "local_sdk_unavailable",
+      message: `Local mode is unavailable in this sidecar runtime: ${toErrorMessage(e, "could not load @cursor/february")}`,
+    });
+    return;
+  }
   const cwd = process.env.CURSORCRAFT_LOCAL_CWD ?? join(__dirname, "..", "..");
   let agent = localAgents.get(uuid);
   if (!agent) {

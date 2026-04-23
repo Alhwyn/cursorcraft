@@ -212,6 +212,10 @@ public final class CursorMenu {
     private static ItemStack connectStack(PlayerSession session) {
         Material mat = session.sidecarKeyConfigured ? Material.LIME_DYE : Material.ORANGE_DYE;
         String lore = session.sidecarKeyConfigured ? "API key OK on agent" : "Paste key (saved on agent)";
+        if (session.isApiKeyValidationPending()) {
+            mat = Material.YELLOW_DYE;
+            lore = "Validating key...";
+        }
         return labeled(mat, "Connect", lore);
     }
 

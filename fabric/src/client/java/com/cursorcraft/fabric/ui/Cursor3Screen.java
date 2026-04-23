@@ -34,6 +34,13 @@ public final class Cursor3Screen extends Screen {
     private static final int REVIEW_STRIP_HEIGHT = 30;
     private static final int REVIEW_BADGE_BG = 0xFF3D4F6B;
     private static final long KEY_VALIDATION_TIMEOUT_MS = 15_000L;
+    private static final int CHAT_LABEL_ROW = 14;
+    private static final int API_KEY_BUTTON_H = 20;
+    private static final int API_KEY_BUTTON_W = 110;
+    /** Filled behind title + key lines + API key button; avoids text bleeding into the transcript. */
+    private static final int HEADER_BAND_BG = 0xE016181C;
+    private static final String API_KEY_HINT =
+            "Set CURSOR_API_KEY in .env or use the API key button below.";
 
     private static final String[] MODELS = {
         "default", "composer-2", "gpt-5.2", "claude-4-sonnet-thinking",
@@ -83,6 +90,8 @@ public final class Cursor3Screen extends Screen {
     private final List<String> artifactLines = new ArrayList<>();
     private String agentsNextCursor = "";
     private long keyValidationStartedAtMs = 0L;
+    private boolean haveSeenReady;
+    private boolean sentInitialPing;
 
     private final List<AgentItem> agents = new ArrayList<>();
     private int selectedAgentIndex = -1;
@@ -292,11 +301,15 @@ public final class Cursor3Screen extends Screen {
                 .bounds(L.leftColRight - 44, L.top + 4, 20, 14)
                 .build();
 
+        int maxHeaderPx = centerHeaderMaxPx(L);
+        int headerTextH = measureCenterHeaderTextOnlyHeight(maxHeaderPx);
+        int btnX = L.pad + L.leftW + 8;
+        int buttonY = L.top + 8 + headerTextH + 6;
         apiKeyOpenBtn = Button.builder(Component.literal("API key…"), b -> {
                     setupMode = true;
                     init();
                 })
-                .bounds(L.centerRight - 88, L.top + 2, 86, 16)
+                .bounds(btnX, buttonY, API_KEY_BUTTON_W, API_KEY_BUTTON_H)
                 .build();
 
         addRenderableWidget(cloudRepoBox);
@@ -323,6 +336,12 @@ public final class Cursor3Screen extends Screen {
         if (sidecarKeyConfigured) {
             requestAgentsPage(null);
             socket.sendMe();
+        }
+        if (socket.isConnected()) {
+            sentInitialPing = true;
+            socket.ping();
+        } else {
+            sentInitialPing = false;
         }
     }
 
@@ -416,6 +435,7 @@ public final class Cursor3Screen extends Screen {
         String type = o.has("type") ? o.get("type").getAsString() : "";
         switch (type) {
             case "ready" -> {
+                haveSeenReady = true;
                 keyValidationStartedAtMs = 0L;
                 if (o.has("apiKeyConfigured")
                         && o.get("apiKeyConfigured").getAsBoolean()) {
@@ -440,6 +460,7 @@ public final class Cursor3Screen extends Screen {
                 }
             }
             case "keyOk" -> {
+                haveSeenReady = true;
                 keyValidationStartedAtMs = 0L;
                 sidecarKeyConfigured = true;
                 apiKeyStatusLine = "API key: OK (sidecar)";
@@ -740,6 +761,21 @@ public final class Cursor3Screen extends Screen {
             keyValidationStartedAtMs = 0L;
             connectionStatus = "Validation timed out. Check sidecar log and network, then retry.";
         }
+        if (!setupMode) {
+            if (socket.isConnected() && !sentInitialPing) {
+                sentInitialPing = true;
+                socket.ping();
+            }
+            if (apiKeyOpenBtn != null) {
+                Layout L = layout();
+                int mpx = centerHeaderMaxPx(L);
+                int h = measureCenterHeaderTextOnlyHeight(mpx);
+                int by = L.top + 8 + h + 6;
+                int bx = L.pad + L.leftW + 8;
+                apiKeyOpenBtn.setX(bx);
+                apiKeyOpenBtn.setY(by);
+            }
+        }
     }
 
     @Override
@@ -747,17 +783,18 @@ public final class Cursor3Screen extends Screen {
             GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         if (setupMode) {
             graphics.fill(0, 0, width, height, 0xE0101010);
-            int cx = width / 2;
-            int cy = height / 2 - 50;
+            int w = Math.min(280, this.width - 40);
+            int cx = this.width / 2 - w / 2;
+            int cy = this.height / 2 - 50;
             graphics.text(
-                    font, "Connect to Cursor (sidecar)", cx - 90, cy - 8, ACCENT, false);
-            graphics.text(
-                    font,
-                    connectionStatus,
-                    12,
-                    12,
-                    TEXT_MUTED,
-                    false);
+                    font, "Connect to Cursor (sidecar)", this.width / 2 - 100, cy - 8, ACCENT, false);
+            int statusY = cy + 64;
+            int maxW = w - 4;
+            int sy = statusY;
+            for (String line : wordWrap(connectionStatus, maxW)) {
+                graphics.text(font, line, cx + 4, sy, TEXT_MUTED, false);
+                sy += lineHeight + 1;
+            }
             super.extractRenderState(graphics, mouseX, mouseY, delta);
             return;
         }
@@ -810,59 +847,78 @@ public final class Cursor3Screen extends Screen {
             graphics.text(font, "· local mode", xL0 + 4, agentListTop, TEXT_MUTED, false);
         }
 
-        graphics.text(font, "cursorcraft", xL1 + 12, y0 + 10, TEXT_MAIN, false);
-        graphics.text(font, connectionStatus, xL1 + 12, y0 + 22, TEXT_MUTED, false);
-        String keyStatus =
-                apiKeyStatusLine.isEmpty()
-                        ? (sidecarKeyConfigured ? "API key: OK (sidecar)" : "API key: not set")
-                        : apiKeyStatusLine;
-        int headerY = y0 + 34;
-        graphics.text(font, keyStatus, xL1 + 12, headerY, TEXT_MUTED, false);
-        headerY += 12;
-        graphics.text(
-                font,
-                "Set CURSOR_API_KEY in .env or use API key…",
-                xL1 + 12,
-                headerY,
-                TEXT_MUTED,
-                false);
-        if (!accountLabel.isEmpty()) {
-            headerY += 12;
-            graphics.text(font, accountLabel, xL1 + 12, headerY, TEXT_MUTED, false);
+        trLeft = xL1 + 8;
+        trRight = xR0 - 12;
+        trBottom = y1 - 8;
+
+        int maxHeaderPx = centerHeaderMaxPx(L);
+        int headerTextH = measureCenterHeaderTextOnlyHeight(maxHeaderPx);
+        int headerBtnY = y0 + 8 + headerTextH + 6;
+        int headerBandBottom = headerBtnY + API_KEY_BUTTON_H + 4;
+        graphics.fill(xL1 + 4, y0, xR0 - 4, headerBandBottom, HEADER_BAND_BG);
+
+        int hx = xL1 + 8;
+        int hy = y0 + 8;
+        for (String line : wordWrap("cursorcraft", maxHeaderPx)) {
+            graphics.text(font, line, hx, hy, TEXT_MAIN, false);
+            hy += lineHeight + 1;
         }
+        for (String line : wordWrap(connectionStatus, maxHeaderPx)) {
+            graphics.text(font, line, hx, hy, TEXT_MUTED, false);
+            hy += lineHeight + 1;
+        }
+        for (String line : wordWrap(getKeyStatusLine(), maxHeaderPx)) {
+            graphics.text(font, line, hx, hy, TEXT_MUTED, false);
+            hy += lineHeight + 1;
+        }
+        for (String line : wordWrap(API_KEY_HINT, maxHeaderPx)) {
+            graphics.text(font, line, hx, hy, TEXT_MUTED, false);
+            hy += lineHeight + 1;
+        }
+        if (!accountLabel.isEmpty()) {
+            for (String line : wordWrap(accountLabel, maxHeaderPx)) {
+                graphics.text(font, line, hx, hy, TEXT_MUTED, false);
+                hy += lineHeight + 1;
+            }
+        }
+
         if (isCloud() && cloudRepoBox != null && cloudRepoBox.isVisible()) {
             graphics.text(font, "Repo", centerLeftX(L) - 0, L.repoRowY - 10, TEXT_MUTED, false);
         }
 
-        trLeft = xL1 + 8;
-        trTop = headerY + 12;
-        trRight = xR0 - 12;
-        trBottom = y1 - 8;
+        trTop = headerBandBottom + 4;
+        graphics.text(font, "Chat", trLeft + 2, trTop + 2, ACCENT, false);
+        int afterChatLabel = trTop + CHAT_LABEL_ROW;
+        if (reviewBannerVisible) {
+            reviewStripTop = afterChatLabel;
+            reviewStripBottom = afterChatLabel + REVIEW_STRIP_HEIGHT;
+            transcriptInnerTop = reviewStripBottom;
+        } else {
+            transcriptInnerTop = afterChatLabel;
+        }
 
         int wrapW = trRight - trLeft - 4;
-        transcriptInnerTop = trTop + (reviewBannerVisible ? REVIEW_STRIP_HEIGHT : 0);
         int innerH = trBottom - transcriptInnerTop;
         int contentH = measureTranscriptContentHeight(wrapW);
         transcriptMaxScroll = Math.max(0, contentH - innerH);
         transcriptScroll = Math.min(Math.max(0, transcriptScroll), transcriptMaxScroll);
 
         if (reviewBannerVisible) {
-            reviewStripTop = trTop;
-            reviewStripBottom = trTop + REVIEW_STRIP_HEIGHT;
-            graphics.fill(trLeft, trTop, trRight, trTop + 1, ACCENT);
-            graphics.fill(trLeft, trTop + 1, trRight, reviewStripBottom, 0xE8182436);
+            int rsTop = reviewStripTop;
+            reviewStripBottom = rsTop + REVIEW_STRIP_HEIGHT;
+            graphics.fill(trLeft, rsTop, trRight, rsTop + 1, ACCENT);
+            graphics.fill(trLeft, rsTop + 1, trRight, reviewStripBottom, 0xE8182436);
             int badge = Math.max(1, reviewBadgeCount);
             String badgeStr = badge > 99 ? "99+" : String.valueOf(badge);
             int bx0 = trLeft + 6;
             int bx1 = bx0 + 22;
-            int by0 = trTop + 6;
-            int by1 = trTop + 24;
-            graphics.fill(bx0, by0, bx1, by1, REVIEW_BADGE_BG);
+            int by0 = rsTop + 6;
+            graphics.fill(bx0, by0, bx1, by0 + 18, REVIEW_BADGE_BG);
             int bxPad = badgeStr.length() > 2 ? 2 : badgeStr.length() > 1 ? 5 : 8;
             graphics.text(font, badgeStr, bx0 + bxPad, by0 + 5, TEXT_MAIN, false);
             int textX = bx1 + 8;
             int btnH = 18;
-            int btnY = trTop + 6;
+            int btnY = rsTop + 6;
             reviewHitDismissRight = trRight - 8;
             reviewHitDismissLeft = reviewHitDismissRight - 58;
             reviewHitJumpRight = reviewHitDismissLeft - 6;
@@ -873,7 +929,7 @@ public final class Cursor3Screen extends Screen {
             if (reviewTitle.length() > titleChars) {
                 reviewTitle = reviewTitle.substring(0, Math.max(12, titleChars - 1)) + "…";
             }
-            graphics.text(font, reviewTitle, textX, trTop + 9, TEXT_MAIN, false);
+            graphics.text(font, reviewTitle, textX, rsTop + 9, TEXT_MAIN, false);
             graphics.fill(reviewHitJumpLeft, btnY, reviewHitJumpRight, btnY + btnH, 0xFF2A3548);
             graphics.text(font, "Latest", reviewHitJumpLeft + 8, btnY + 5, ACCENT, false);
             graphics.fill(reviewHitDismissLeft, btnY, reviewHitDismissRight, btnY + btnH, 0xFF2A3548);
@@ -1078,5 +1134,40 @@ public final class Cursor3Screen extends Screen {
             i = end;
         }
         return out;
+    }
+
+    private int centerHeaderMaxPx(Layout L) {
+        int xL1 = L.pad + L.leftW;
+        int xR0 = this.width - L.pad - L.rightW;
+        return Math.max(48, (xR0 - 8) - (xL1 + 8));
+    }
+
+    private int lineBlockHeight(String s, int maxPx) {
+        return wordWrap(s, maxPx).size() * (lineHeight + 1);
+    }
+
+    private int measureCenterHeaderTextOnlyHeight(int maxPx) {
+        int h = 0;
+        h += lineBlockHeight("cursorcraft", maxPx);
+        h += lineBlockHeight(connectionStatus, maxPx);
+        h += lineBlockHeight(getKeyStatusLine(), maxPx);
+        h += lineBlockHeight(API_KEY_HINT, maxPx);
+        if (!accountLabel.isEmpty()) {
+            h += lineBlockHeight(accountLabel, maxPx);
+        }
+        return h;
+    }
+
+    private String getKeyStatusLine() {
+        if (!socket.isConnected()) {
+            return "API key: sidecar not connected (is it running?)";
+        }
+        if (!haveSeenReady) {
+            return "Connection: checking sidecar…";
+        }
+        if (apiKeyStatusLine.isEmpty()) {
+            return sidecarKeyConfigured ? "API key: OK (sidecar)" : "API key: not set";
+        }
+        return apiKeyStatusLine;
     }
 }
