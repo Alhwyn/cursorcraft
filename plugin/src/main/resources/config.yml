@@ -1,0 +1,10 @@
+agent:
+  host: 127.0.0.1
+  port: 8787
+# local | cloud (cloud needs repos in agent env or first WS message)
+mode: local
+resourcePack:
+  enabled: true
+  # Zip URL from agent sidecar after `bun run build:pack`
+  url: http://127.0.0.1:8787/resourcepack.zip
+  force: false

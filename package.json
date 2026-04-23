@@ -1,0 +1,18 @@
+{
+  "name": "cursorcraft",
+  "type": "module",
+  "private": true,
+  "workspaces": ["agent"],
+  "scripts": {
+    "dev:agent": "bun --hot ./agent/src/server.ts",
+    "build:agent": "bun build ./agent/src/server.ts --outdir agent/dist --target bun",
+    "build:pack": "bun run ./scripts/build-pack.ts",
+    "build:plugin": "cd plugin && ./gradlew shadowJar --no-daemon",
+    "build:fabric": "cd fabric && ./gradlew build --no-daemon",
+    "dev": "bun run ./scripts/dev.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}

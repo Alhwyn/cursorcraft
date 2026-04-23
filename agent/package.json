@@ -1,0 +1,12 @@
+{
+  "name": "agent",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@cursor/february": "^1.0.4"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}

@@ -1,0 +1,14 @@
+name: Cursorcraft
+version: ${version}
+main: com.cursorcraft.CursorCraftPlugin
+api-version: '26.1.2'
+description: Cursor-style agent GUI bridge
+commands:
+  cursor:
+    description: Open the Cursorcraft agent GUI
+    usage: /cursor
+    permission: cursorcraft.use
+permissions:
+  cursorcraft.use:
+    description: Use Cursorcraft GUI
+    default: true

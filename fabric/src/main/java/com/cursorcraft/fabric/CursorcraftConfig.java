@@ -1,0 +1,55 @@
+package com.cursorcraft.fabric;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
+
+/** Client config: sidecar host/port and defaults (no API keys). */
+public final class CursorcraftConfig {
+
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    public static CursorcraftConfig INSTANCE = new CursorcraftConfig();
+
+    public String host = "127.0.0.1";
+    public int port = 8787;
+    /** local | cloud */
+    public String mode = "local";
+    public String model = "composer-2";
+    /** Default GitHub repo URL for new cloud launches (optional). */
+    public String cloudRepo = "";
+    /** Base ref for cloudRepo (branch / tag). */
+    public String cloudRef = "main";
+
+    public static void load() {
+        Path path = FabricLoader.getInstance().getConfigDir().resolve("cursorcraft.json");
+        if (Files.isRegularFile(path)) {
+            try {
+                String json = Files.readString(path);
+                CursorcraftConfig c = GSON.fromJson(json, CursorcraftConfig.class);
+                if (c != null) INSTANCE = c;
+            } catch (IOException e) {
+                INSTANCE = new CursorcraftConfig();
+            }
+        } else {
+            save();
+        }
+        if (INSTANCE.mode == null || INSTANCE.mode.isBlank()) INSTANCE.mode = "local";
+        if (INSTANCE.host == null || INSTANCE.host.isBlank()) INSTANCE.host = "127.0.0.1";
+        if (INSTANCE.model == null || INSTANCE.model.isBlank()) INSTANCE.model = "composer-2";
+    }
+
+    public static void save() {
+        Path path = FabricLoader.getInstance().getConfigDir().resolve("cursorcraft.json");
+        try {
+            Files.createDirectories(path.getParent());
+            Files.writeString(path, GSON.toJson(INSTANCE));
+        } catch (IOException ignored) {
+        }
+    }
+
+    private CursorcraftConfig() {}
+}
