@@ -71,6 +71,19 @@ public final class BridgeClient {
         ws.sendText(new String(bytes, StandardCharsets.UTF_8), true);
     }
 
+    public void sendPing() {
+        JsonObject o = new JsonObject();
+        o.addProperty("type", "ping");
+        send(o);
+    }
+
+    public void sendSetApiKey(String key) {
+        JsonObject o = new JsonObject();
+        o.addProperty("type", "setApiKey");
+        o.addProperty("key", key);
+        send(o);
+    }
+
     public void sendPrompt(
             String playerUuid,
             String prompt,

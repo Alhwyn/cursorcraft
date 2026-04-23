@@ -20,6 +20,7 @@ public final class CursorcraftClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         CursorcraftConfig.load();
+        SidecarLauncher.ensureAsync();
 
         OPEN_KEY = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping(

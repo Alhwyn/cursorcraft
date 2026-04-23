@@ -38,14 +38,34 @@ Pick one:
 
 3. **Manual file:** put the raw key in `~/.config/cursorcraft/apikey` (same as in-game).
 
-### 2. Run the agent
+### 2. Sidecar (local bridge)
 
-```bash
-bun install
-bun run dev:agent
-```
+**Normal use — you do not need a separate terminal:** after you [install **Bun**](https://bun.sh) (so it is on your `PATH`), the **Fabric mod starts the sidecar** on launch. It runs the **bundled** `sidecar.cjs` from the mod JAR (produced by `bun run build:fabric`, which also builds that file). The game writes logs to **`.minecraft/logs/cursorcraft-sidecar.log`**.
 
-Leave this terminal open. Check `http://127.0.0.1:8787/health` — you want `"cursorApiKeyConfigured": true`.
+- If a process is **already** listening on the configured port (e.g. you ran the agent from the repo in another window), the mod does **not** start a second one.
+- If you **refuse to install Bun**, start the sidecar by hand: from the repo, `bun install` in `agent/`, then `bun run dev:agent`, and set **`"autoStartSidecar": false`** in `.minecraft/config/cursorcraft.json` to silence startup attempts.
+
+Check `http://127.0.0.1:8787/health` — you want `"ok": true` and `"cursorApiKeyConfigured": true` after your key is set.
+
+### Sidecar troubleshooting (validation hangs)
+
+- Sidecar log path is tied to your game directory: **`{gameDir}/logs/cursorcraft-sidecar.log`**. On macOS launcher defaults this is usually **`~/Library/Application Support/minecraft/logs/cursorcraft-sidecar.log`**.
+- Main Fabric log is **`{gameDir}/logs/latest.log`**.
+- Tail both while testing:
+
+  ```bash
+  tail -f "$HOME/Library/Application Support/minecraft/logs/latest.log" \
+    "$HOME/Library/Application Support/minecraft/logs/cursorcraft-sidecar.log"
+  ```
+
+- Health check:
+
+  ```bash
+  curl -sS "http://127.0.0.1:8787/health"
+  ```
+
+  - Expected JSON from current sidecar: `{"ok":true,"cursorApiKeyConfigured":...}`.
+  - `/health` only means the local sidecar is up (and whether a key is configured locally); it does **not** prove the key validates against Cursor Cloud.
 
 ### 3. Build the mod JAR
 
@@ -53,7 +73,12 @@ Leave this terminal open. Check `http://127.0.0.1:8787/health` — you want `"cu
 bun run build:fabric
 ```
 
-Output: **`fabric/build/libs/`** (the `cursorcraft-…jar`, not `*-sources`).
+Outputs:
+
+- **`dist/cursorcraft-fabric.jar`** — stable name, copy this into `.minecraft/mods/`
+- **`fabric/build/libs/`** — versioned `cursorcraft-…jar` (not `*-sources`)
+
+To also build the resource pack in one step: `bun run build` (pack + Fabric + `dist/` JAR).
 
 ### 4. Install in Minecraft
 

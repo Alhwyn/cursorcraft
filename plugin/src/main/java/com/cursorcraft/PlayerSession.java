@@ -19,6 +19,8 @@ public final class PlayerSession {
     public volatile boolean planMode = true;
     public volatile String model = "composer-2";
     public volatile boolean hologramVisible = false;
+    /** Set from sidecar {@code ready} / {@code keyOk} (matches Fabric Connect flow). */
+    public volatile boolean sidecarKeyConfigured = false;
     private final HologramPanel hologram = new HologramPanel(player);
     private @Nullable CursorMenu activeMenu;
 
@@ -56,6 +58,22 @@ public final class PlayerSession {
         if (!player.isOnline()) return;
         String type = o.has("type") ? o.get("type").getAsString() : "";
         switch (type) {
+            case "ready" -> {
+                boolean ok = o.has("apiKeyConfigured") && o.get("apiKeyConfigured").getAsBoolean();
+                sidecarKeyConfigured = ok;
+                if (!ok) {
+                    player.sendMessage(
+                            "§eCursorcraft: no API key on agent — click §fConnect §ein the menu.");
+                }
+                CursorMenu menu = activeMenu;
+                if (menu != null) menu.scheduleRefresh();
+            }
+            case "keyOk" -> {
+                sidecarKeyConfigured = true;
+                player.sendMessage("§aCursorcraft: API key saved on agent.");
+                CursorMenu menu = activeMenu;
+                if (menu != null) menu.scheduleRefresh();
+            }
             case "meta" -> {
                 if (o.has("agentId")) cloudAgentId = o.get("agentId").getAsString();
                 if (o.has("runId")) lastRunId = o.get("runId").getAsString();
@@ -86,7 +104,17 @@ public final class PlayerSession {
                 CursorMenu menu = activeMenu;
                 if (menu != null) menu.scheduleRefresh();
             }
-            case "error" -> player.sendMessage("§cCursorcraft: " + o.get("message").getAsString());
+            case "error" -> {
+                String msg = o.get("message").getAsString();
+                player.sendMessage("§cCursorcraft: " + msg);
+                String code =
+                        o.has("code") && !o.get("code").isJsonNull() ? o.get("code").getAsString() : "";
+                if ("missing_api_key".equals(code)) {
+                    sidecarKeyConfigured = false;
+                    CursorMenu menu = activeMenu;
+                    if (menu != null) menu.scheduleRefresh();
+                }
+            }
             default -> { }
         }
     }

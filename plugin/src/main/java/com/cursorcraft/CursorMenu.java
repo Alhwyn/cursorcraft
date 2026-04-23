@@ -31,6 +31,7 @@ public final class CursorMenu {
     private final CustomItem planBtn;
     private final CustomItem modelBtn;
     private final CustomItem holoBtn;
+    private final CustomItem connectBtn;
     private final Gui gui;
     private @Nullable BukkitTask refreshTask;
 
@@ -41,6 +42,7 @@ public final class CursorMenu {
             CustomItem planBtn,
             CustomItem modelBtn,
             CustomItem holoBtn,
+            CustomItem connectBtn,
             Gui gui) {
         this.session = session;
         this.streamItem = streamItem;
@@ -48,6 +50,7 @@ public final class CursorMenu {
         this.planBtn = planBtn;
         this.modelBtn = modelBtn;
         this.holoBtn = holoBtn;
+        this.connectBtn = connectBtn;
         this.gui = gui;
     }
 
@@ -150,6 +153,11 @@ public final class CursorMenu {
         CustomItem modelBtnRef = modelRef[0];
         CustomItem holoBtnRef = holoRef[0];
 
+        CustomItem connectBtnRef = CustomItem.builder()
+                .setItemProvider(pl -> new ItemWrapper(connectStack(session)))
+                .addClickHandler((it, click) -> ApiKeyInput.open(session))
+                .build();
+
         Gui gui = Gui.builder()
                 .setStructure(
                         "#########",
@@ -157,12 +165,13 @@ public final class CursorMenu {
                         "#LssssR##",
                         "#LssssR##",
                         "#LttttR##",
-                        "#pPm>^x##")
+                        "#cpPm>^x#")
                 .addIngredient('#', border)
                 .addIngredient('L', leftItem)
                 .addIngredient('s', streamItem)
                 .addIngredient('t', toolItem)
                 .addIngredient('R', rightItem)
+                .addIngredient('c', connectBtnRef)
                 .addIngredient('p', promptBtn)
                 .addIngredient('P', planBtnRef)
                 .addIngredient('m', modelBtnRef)
@@ -171,7 +180,8 @@ public final class CursorMenu {
                 .addIngredient('x', stopBtn)
                 .build();
 
-        CursorMenu menu = new CursorMenu(session, streamItem, toolItem, planBtnRef, modelBtnRef, holoBtnRef, gui);
+        CursorMenu menu = new CursorMenu(
+                session, streamItem, toolItem, planBtnRef, modelBtnRef, holoBtnRef, connectBtnRef, gui);
         session.setActiveMenu(menu);
 
         Window.mergedBuilder()
@@ -197,6 +207,12 @@ public final class CursorMenu {
 
     private static ItemStack modelStack(PlayerSession session) {
         return labeled(Material.ENDER_EYE, "Model", session.model);
+    }
+
+    private static ItemStack connectStack(PlayerSession session) {
+        Material mat = session.sidecarKeyConfigured ? Material.LIME_DYE : Material.ORANGE_DYE;
+        String lore = session.sidecarKeyConfigured ? "API key OK on agent" : "Paste key (saved on agent)";
+        return labeled(mat, "Connect", lore);
     }
 
     private static ItemStack sidebarStack(PlayerSession session) {
@@ -277,6 +293,7 @@ public final class CursorMenu {
                     planBtn.notifyWindows();
                     modelBtn.notifyWindows();
                     holoBtn.notifyWindows();
+                    connectBtn.notifyWindows();
                 }, 2L);
     }
 

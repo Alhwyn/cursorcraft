@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveApiKey, saveKeyToFile, setKeyInMemory } from "./apiKeyStore.js";
 import {
+  CursorCloudTimeoutError,
   normalizeAgentsForClient,
   v0deleteAgent,
   v0downloadArtifact,
@@ -26,7 +27,9 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const PORT = Number(process.env.CURSORCRAFT_AGENT_PORT ?? "8787");
 /** v1: launch body with repos[], run + SSE stream (not in v0 OpenAPI for stream). */
 const API_V1 = "https://api.cursor.com/v1";
-const PACK_ROOT = join(__dirname, "..", "..", "pack");
+const PACK_ROOT = process.env.CURSORCRAFT_PACK_ROOT?.trim()
+  ? process.env.CURSORCRAFT_PACK_ROOT
+  : join(__dirname, "..", "..", "pack");
 
 type WireMsg =
   | { type: "ready"; version: string; apiKeyConfigured?: boolean }
@@ -98,6 +101,14 @@ function basicAuthHeader(apiKey: string): string {
 
 function send(ws: Bun.ServerWebSocket<{ uuid?: string }>, msg: WireMsg) {
   ws.send(JSON.stringify(msg));
+}
+
+function toErrorMessage(e: unknown, fallback: string): string {
+  return e instanceof Error ? e.message : fallback;
+}
+
+function isLikelyNetworkError(e: unknown): boolean {
+  return e instanceof TypeError;
 }
 
 function summarizeArgs(args: unknown): string | undefined {
@@ -456,21 +467,47 @@ Bun.serve<{ uuid?: string }>({
           send(ws, { type: "error", code: "bad_key", message: "empty key" });
           return;
         }
+        const validationStartMs = Date.now();
+        console.log("cursorcraft: validating API key with Cursor /v0/me");
         try {
           await v0getMe(key);
         } catch (e) {
+          const elapsedMs = Date.now() - validationStartMs;
+          if (e instanceof CursorCloudTimeoutError) {
+            console.warn(`cursorcraft: API key validation timed out after ${elapsedMs}ms`);
+            send(ws, {
+              type: "error",
+              code: "cursor_api_timeout",
+              message: "Timed out validating key with Cursor. Check network/proxy and try again.",
+            });
+            return;
+          }
+          if (isLikelyNetworkError(e)) {
+            console.warn(`cursorcraft: API key validation network error after ${elapsedMs}ms: ${toErrorMessage(e, "network error")}`);
+            send(ws, {
+              type: "error",
+              code: "cursor_api_network_error",
+              message: "Could not reach Cursor API. Check internet/proxy and sidecar logs.",
+            });
+            return;
+          }
+          console.warn(
+            `cursorcraft: API key validation rejected after ${elapsedMs}ms: ${toErrorMessage(e, "invalid key")}`,
+          );
           send(ws, {
             type: "error",
             code: "invalid_key",
-            message: e instanceof Error ? e.message : String(e),
+            message: toErrorMessage(e, "Invalid Cursor API key"),
           });
           return;
         }
+        console.log(`cursorcraft: API key validated in ${Date.now() - validationStartMs}ms`);
         setKeyInMemory(key);
         try {
           await saveKeyToFile(key);
         } catch (e) {
-          send(ws, { type: "error", message: e instanceof Error ? e.message : "could not save key file" });
+          console.warn(`cursorcraft: validated key could not be saved to file: ${toErrorMessage(e, "save failed")}`);
+          send(ws, { type: "error", message: toErrorMessage(e, "could not save key file") });
           return;
         }
         send(ws, { type: "keyOk" });

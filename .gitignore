@@ -37,3 +37,5 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .gradle/
 build/
 run/
+# Bundled Bun sidecar copied into the mod JAR by bundle-sidecar-for-fabric.ts
+fabric/src/main/resources/assets/cursorcraft/sidecar/sidecar.cjs

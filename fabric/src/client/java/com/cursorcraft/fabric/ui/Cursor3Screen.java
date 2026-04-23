@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonElement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -29,6 +30,10 @@ public final class Cursor3Screen extends Screen {
     private static final int TEXT_MUTED = 0xFF9AA0A6;
     private static final int ACCENT = 0xFF6C9EFF;
     private static final int SEL_BG = 0xFF2A3A5C;
+    /** Composer-style “pending review” strip under the header (badge + actions). */
+    private static final int REVIEW_STRIP_HEIGHT = 30;
+    private static final int REVIEW_BADGE_BG = 0xFF3D4F6B;
+    private static final long KEY_VALIDATION_TIMEOUT_MS = 15_000L;
 
     private static final String[] MODELS = {
         "default", "composer-2", "gpt-5.2", "claude-4-sonnet-thinking",
@@ -77,13 +82,25 @@ public final class Cursor3Screen extends Screen {
     private final List<String> toolLines = new ArrayList<>();
     private final List<String> artifactLines = new ArrayList<>();
     private String agentsNextCursor = "";
+    private long keyValidationStartedAtMs = 0L;
 
     private final List<AgentItem> agents = new ArrayList<>();
     private int selectedAgentIndex = -1;
 
     private int trLeft, trTop, trRight, trBottom;
+    private int transcriptInnerTop;
+    private int transcriptMaxScroll;
     private int agentColLeft, agentColRight, agentListTop, agentListBottom;
     private int lineHeight = 9;
+
+    private boolean reviewBannerVisible;
+    private int reviewBadgeCount;
+    private int reviewStripTop;
+    private int reviewStripBottom;
+    private int reviewHitDismissLeft;
+    private int reviewHitDismissRight;
+    private int reviewHitJumpLeft;
+    private int reviewHitJumpRight;
 
     public Cursor3Screen() {
         super(Component.literal("cursorcraft"));
@@ -134,6 +151,7 @@ public final class Cursor3Screen extends Screen {
         connectBtn = Button.builder(Component.literal("Connect"), b -> doConnect())
                 .bounds(cx, cy + 36, w, 20)
                 .build();
+        connectBtn.active = socket.isConnected();
 
         addRenderableWidget(apiKeyBox);
         addRenderableWidget(connectBtn);
@@ -141,12 +159,25 @@ public final class Cursor3Screen extends Screen {
 
     private void doConnect() {
         if (apiKeyBox == null) return;
+        if (!socket.isConnected()) {
+            connectionStatus = "Sidecar websocket is not connected yet. Please wait.";
+            socket.connect(CursorcraftConfig.INSTANCE.host, CursorcraftConfig.INSTANCE.port)
+                    .exceptionally(
+                            e -> {
+                                connectionStatus = e.getCause() != null
+                                        ? e.getCause().getMessage()
+                                        : e.getMessage();
+                                return null;
+                            });
+            return;
+        }
         String k = apiKeyBox.getValue().trim();
         if (k.isEmpty()) {
             connectionStatus = "Key cannot be empty.";
             return;
         }
         connectionStatus = "Validating…";
+        keyValidationStartedAtMs = System.currentTimeMillis();
         socket.sendSetApiKey(k);
     }
 
@@ -350,6 +381,7 @@ public final class Cursor3Screen extends Screen {
         transcript.add("");
         streamBuf.setLength(0);
         thinkingLine = "";
+        clearReviewBanner();
         promptBox.setValue("");
         String tid = (isCloud() && selectedAgent() != null) ? selectedAgent().id : "";
         String cr = cloudRepoBox != null ? cloudRepoBox.getValue() : "";
@@ -384,6 +416,7 @@ public final class Cursor3Screen extends Screen {
         String type = o.has("type") ? o.get("type").getAsString() : "";
         switch (type) {
             case "ready" -> {
+                keyValidationStartedAtMs = 0L;
                 if (o.has("apiKeyConfigured")
                         && o.get("apiKeyConfigured").getAsBoolean()) {
                     sidecarKeyConfigured = true;
@@ -407,6 +440,7 @@ public final class Cursor3Screen extends Screen {
                 }
             }
             case "keyOk" -> {
+                keyValidationStartedAtMs = 0L;
                 sidecarKeyConfigured = true;
                 apiKeyStatusLine = "API key: OK (sidecar)";
                 connectionStatus = "Key saved. Loading…";
@@ -553,7 +587,12 @@ public final class Cursor3Screen extends Screen {
             }
             case "error" -> {
                 String code = o.has("code") ? o.get("code").getAsString() : "";
-                if ("missing_api_key".equals(code) || "invalid_key".equals(code) || "bad_key".equals(code)) {
+                if ("missing_api_key".equals(code)
+                        || "invalid_key".equals(code)
+                        || "bad_key".equals(code)
+                        || "cursor_api_timeout".equals(code)
+                        || "cursor_api_network_error".equals(code)) {
+                    keyValidationStartedAtMs = 0L;
                     sidecarKeyConfigured = false;
                     apiKeyStatusLine = "API key: not set";
                     accountLabel = "";
@@ -596,7 +635,12 @@ public final class Cursor3Screen extends Screen {
                     streamBuf.setLength(0);
                 }
                 thinkingLine = "";
-                runStatus = o.has("status") ? o.get("status").getAsString() : "done";
+                String st = o.has("status") ? o.get("status").getAsString() : "done";
+                runStatus = st;
+                if (isReviewableCompletion(st)) {
+                    reviewBadgeCount = Math.min(99, reviewBadgeCount + 1);
+                    reviewBannerVisible = true;
+                }
             }
             default -> { }
         }
@@ -614,6 +658,40 @@ public final class Cursor3Screen extends Screen {
         String body = raw.replace("\n", " ").trim();
         if (body.length() > 600) body = body.substring(0, 597) + "…";
         return "§bCursor §8· §7" + body;
+    }
+
+    private void clearReviewBanner() {
+        reviewBannerVisible = false;
+        reviewBadgeCount = 0;
+    }
+
+    /** True when the run finished in a state worth surfacing as “ready for review” (IDE-style). */
+    private static boolean isReviewableCompletion(String status) {
+        if (status == null || status.isBlank()) return true;
+        String u = status.toUpperCase(Locale.ROOT);
+        if (u.contains("CANCEL")) return false;
+        if (u.contains("FAIL")) return false;
+        if (u.contains("ERROR")) return false;
+        if (u.contains("ABORT")) return false;
+        return true;
+    }
+
+    private int measureTranscriptContentHeight(int maxWrapPx) {
+        int y = 0;
+        for (String line : transcript) {
+            for (String w : wordWrap(line, maxWrapPx)) {
+                y += font.lineHeight + 1;
+            }
+        }
+        if (!streamBuf.isEmpty()) {
+            for (String w : wordWrap("§b… §7" + streamBuf, maxWrapPx)) {
+                y += font.lineHeight + 1;
+            }
+        }
+        if (!thinkingLine.isEmpty()) {
+            y += font.lineHeight + 1;
+        }
+        return y;
     }
 
     private record AgentItem(String id, String name, String status, String repository) { }
@@ -648,6 +726,20 @@ public final class Cursor3Screen extends Screen {
     public void resize(int w, int h) {
         super.resize(w, h);
         init();
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        if (setupMode && connectBtn != null) {
+            connectBtn.active = socket.isConnected();
+        }
+        if (setupMode
+                && keyValidationStartedAtMs > 0L
+                && (System.currentTimeMillis() - keyValidationStartedAtMs) > KEY_VALIDATION_TIMEOUT_MS) {
+            keyValidationStartedAtMs = 0L;
+            connectionStatus = "Validation timed out. Check sidecar log and network, then retry.";
+        }
     }
 
     @Override
@@ -747,16 +839,57 @@ public final class Cursor3Screen extends Screen {
         trRight = xR0 - 12;
         trBottom = y1 - 8;
 
-        graphics.enableScissor(trLeft, trTop, trRight, trBottom);
-        int y = trTop - transcriptScroll;
+        int wrapW = trRight - trLeft - 4;
+        transcriptInnerTop = trTop + (reviewBannerVisible ? REVIEW_STRIP_HEIGHT : 0);
+        int innerH = trBottom - transcriptInnerTop;
+        int contentH = measureTranscriptContentHeight(wrapW);
+        transcriptMaxScroll = Math.max(0, contentH - innerH);
+        transcriptScroll = Math.min(Math.max(0, transcriptScroll), transcriptMaxScroll);
+
+        if (reviewBannerVisible) {
+            reviewStripTop = trTop;
+            reviewStripBottom = trTop + REVIEW_STRIP_HEIGHT;
+            graphics.fill(trLeft, trTop, trRight, trTop + 1, ACCENT);
+            graphics.fill(trLeft, trTop + 1, trRight, reviewStripBottom, 0xE8182436);
+            int badge = Math.max(1, reviewBadgeCount);
+            String badgeStr = badge > 99 ? "99+" : String.valueOf(badge);
+            int bx0 = trLeft + 6;
+            int bx1 = bx0 + 22;
+            int by0 = trTop + 6;
+            int by1 = trTop + 24;
+            graphics.fill(bx0, by0, bx1, by1, REVIEW_BADGE_BG);
+            int bxPad = badgeStr.length() > 2 ? 2 : badgeStr.length() > 1 ? 5 : 8;
+            graphics.text(font, badgeStr, bx0 + bxPad, by0 + 5, TEXT_MAIN, false);
+            int textX = bx1 + 8;
+            int btnH = 18;
+            int btnY = trTop + 6;
+            reviewHitDismissRight = trRight - 8;
+            reviewHitDismissLeft = reviewHitDismissRight - 58;
+            reviewHitJumpRight = reviewHitDismissLeft - 6;
+            reviewHitJumpLeft = reviewHitJumpRight - 52;
+            String reviewTitle = "Run finished — review transcript (or diff in Cursor)";
+            int titleRoom = Math.max(0, reviewHitJumpLeft - textX - 4);
+            int titleChars = Math.max(16, titleRoom / 6);
+            if (reviewTitle.length() > titleChars) {
+                reviewTitle = reviewTitle.substring(0, Math.max(12, titleChars - 1)) + "…";
+            }
+            graphics.text(font, reviewTitle, textX, trTop + 9, TEXT_MAIN, false);
+            graphics.fill(reviewHitJumpLeft, btnY, reviewHitJumpRight, btnY + btnH, 0xFF2A3548);
+            graphics.text(font, "Latest", reviewHitJumpLeft + 8, btnY + 5, ACCENT, false);
+            graphics.fill(reviewHitDismissLeft, btnY, reviewHitDismissRight, btnY + btnH, 0xFF2A3548);
+            graphics.text(font, "Dismiss", reviewHitDismissLeft + 6, btnY + 5, TEXT_MUTED, false);
+        }
+
+        graphics.enableScissor(trLeft, transcriptInnerTop, trRight, trBottom);
+        int y = transcriptInnerTop - transcriptScroll;
         for (String line : transcript) {
-            for (String w : wordWrap(line, trRight - trLeft - 4)) {
+            for (String w : wordWrap(line, wrapW)) {
                 graphics.text(font, w, trLeft + 2, y, TEXT_MAIN, false);
                 y += font.lineHeight + 1;
             }
         }
         if (!streamBuf.isEmpty()) {
-            for (String w : wordWrap("§b… §7" + streamBuf, trRight - trLeft - 4)) {
+            for (String w : wordWrap("§b… §7" + streamBuf, wrapW)) {
                 graphics.text(font, w, trLeft + 2, y, TEXT_MAIN, false);
                 y += font.lineHeight + 1;
             }
@@ -843,6 +976,21 @@ public final class Cursor3Screen extends Screen {
         if (!setupMode && e.button() == 0 && !released) {
             double mouseX = e.x();
             double mouseY = e.y();
+            if (reviewBannerVisible
+                    && mouseY >= reviewStripTop
+                    && mouseY <= reviewStripBottom
+                    && mouseX >= trLeft
+                    && mouseX <= trRight) {
+                if (mouseX >= reviewHitDismissLeft && mouseX <= reviewHitDismissRight) {
+                    clearReviewBanner();
+                    return true;
+                }
+                if (mouseX >= reviewHitJumpLeft && mouseX <= reviewHitJumpRight) {
+                    transcriptScroll = transcriptMaxScroll;
+                    return true;
+                }
+                return true;
+            }
             if (mouseX >= agentColLeft
                     && mouseX <= agentColRight
                     && mouseY >= agentListTop
@@ -885,9 +1033,12 @@ public final class Cursor3Screen extends Screen {
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double deltaY) {
         if (setupMode) return false;
-        if (mouseX >= trLeft && mouseX <= trRight && mouseY >= trTop && mouseY <= trBottom) {
+        if (mouseX >= trLeft
+                && mouseX <= trRight
+                && mouseY >= transcriptInnerTop
+                && mouseY <= trBottom) {
             transcriptScroll -= (int) (deltaY * 14);
-            transcriptScroll = Math.max(0, transcriptScroll);
+            transcriptScroll = Math.min(Math.max(0, transcriptScroll), transcriptMaxScroll);
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, deltaX, deltaY);

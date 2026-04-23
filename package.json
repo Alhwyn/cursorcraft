@@ -8,7 +8,9 @@
     "build:agent": "bun build ./agent/src/server.ts --outdir agent/dist --target bun",
     "build:pack": "bun run ./scripts/build-pack.ts",
     "build:plugin": "cd plugin && ./gradlew shadowJar --no-daemon",
-    "build:fabric": "cd fabric && ./gradlew build --no-daemon",
+    "copy:fabric-jar": "bun run ./scripts/copy-fabric-jar.ts",
+    "build:fabric": "bun run ./scripts/bundle-sidecar-for-fabric.ts && cd fabric && ./gradlew build --no-daemon && bun run copy:fabric-jar",
+    "build": "bun run build:pack && bun run build:fabric",
     "dev": "bun run ./scripts/dev.ts"
   },
   "devDependencies": {

@@ -23,6 +23,12 @@ public final class CursorcraftConfig {
     public String cloudRepo = "";
     /** Base ref for cloudRepo (branch / tag). */
     public String cloudRef = "main";
+    /**
+     * When true (default), the client tries to start the bundled Bun sidecar if nothing is listening
+     * on {@link #port}. Requires Bun on {@code PATH}. Set false to always use a manually started
+     * agent (e.g. {@code bun run dev:agent} from the repo).
+     */
+    public Boolean autoStartSidecar;
 
     public static void load() {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("cursorcraft.json");
@@ -40,6 +46,11 @@ public final class CursorcraftConfig {
         if (INSTANCE.mode == null || INSTANCE.mode.isBlank()) INSTANCE.mode = "local";
         if (INSTANCE.host == null || INSTANCE.host.isBlank()) INSTANCE.host = "127.0.0.1";
         if (INSTANCE.model == null || INSTANCE.model.isBlank()) INSTANCE.model = "composer-2";
+    }
+
+    /** Default on when key is missing (old configs) or null. */
+    public boolean isAutoStartSidecar() {
+        return autoStartSidecar == null || autoStartSidecar;
     }
 
     public static void save() {
