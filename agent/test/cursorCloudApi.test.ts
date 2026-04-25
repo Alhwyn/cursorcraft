@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   CursorCloudTimeoutError,
+  v0followUpAgent,
   normalizeAgentsForClient,
   v0deleteAgent,
   v0downloadArtifact,
@@ -170,6 +171,19 @@ describe("v0downloadArtifact", () => {
 });
 
 describe("lifecycle", () => {
+  test("v0followUpAgent uses POST with prompt body", async () => {
+    responder = async (req) => {
+      expect(await req.json()).toEqual({
+        prompt: { text: "Also update the docs" },
+      });
+      return jsonRes({ id: "abc" });
+    };
+    const r = await v0followUpAgent(KEY, "abc", "Also update the docs");
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.url).toBe("https://api.cursor.com/v0/agents/abc/followup");
+    expect(r).toEqual({ id: "abc" });
+  });
+
   test("v0stopAgent uses POST", async () => {
     responder = () => jsonRes({ id: "abc" });
     const r = await v0stopAgent(KEY, "abc");

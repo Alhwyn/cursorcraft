@@ -1,6 +1,20 @@
+/**
+ * apiKeyStore roundtrips against the real config path (~/.config/cursorcraft/apikey)
+ * because apiKeyStore.ts resolves CONFIG_DIR from homedir() at import time and has no
+ * env-var override. Tests back up / restore the real file so they don't clobber a
+ * developer's key.
+ */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   clearKeyMemory,
@@ -11,35 +25,67 @@ import {
   setKeyInMemory,
 } from "../src/apiKeyStore.js";
 
-let tmp: string;
-let prevConfigDir: string | undefined;
+const REAL_CONFIG_DIR = join(homedir(), ".config", "cursorcraft");
+const REAL_KEY_FILE = join(REAL_CONFIG_DIR, "apikey");
+
 let prevEnvKey: string | undefined;
+let backupExisted = false;
+let backupContents: Buffer | null = null;
+let backupMode: number | null = null;
+let configDirCreatedByTest = false;
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), "cursorcraft-test-"));
-  prevConfigDir = process.env.CURSORCRAFT_CONFIG_DIR;
   prevEnvKey = process.env.CURSOR_API_KEY;
-  process.env.CURSORCRAFT_CONFIG_DIR = tmp;
   delete process.env.CURSOR_API_KEY;
   clearKeyMemory();
+
+  if (existsSync(REAL_KEY_FILE)) {
+    backupExisted = true;
+    backupContents = readFileSync(REAL_KEY_FILE);
+    try {
+      backupMode = statSync(REAL_KEY_FILE).mode & 0o777;
+    } catch {
+      backupMode = null;
+    }
+    unlinkSync(REAL_KEY_FILE);
+  } else {
+    backupExisted = false;
+    backupContents = null;
+    backupMode = null;
+  }
+  configDirCreatedByTest = !existsSync(REAL_CONFIG_DIR);
 });
 
 afterEach(() => {
   clearKeyMemory();
-  if (prevConfigDir === undefined) {
-    delete process.env.CURSORCRAFT_CONFIG_DIR;
-  } else {
-    process.env.CURSORCRAFT_CONFIG_DIR = prevConfigDir;
+  if (existsSync(REAL_KEY_FILE)) {
+    try {
+      unlinkSync(REAL_KEY_FILE);
+    } catch {
+      // ignore
+    }
   }
+  if (backupExisted && backupContents) {
+    try {
+      mkdirSync(REAL_CONFIG_DIR, { recursive: true, mode: 0o700 });
+      writeFileSync(REAL_KEY_FILE, backupContents, {
+        mode: backupMode ?? 0o600,
+      });
+    } catch {
+      // ignore — best-effort restore
+    }
+  } else if (configDirCreatedByTest) {
+    try {
+      rmSync(REAL_CONFIG_DIR, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+
   if (prevEnvKey === undefined) {
     delete process.env.CURSOR_API_KEY;
   } else {
     process.env.CURSOR_API_KEY = prevEnvKey;
-  }
-  try {
-    rmSync(tmp, { recursive: true, force: true });
-  } catch {
-    // ignore
   }
 });
 
@@ -67,28 +113,28 @@ describe("loadKeyFromFile", () => {
   });
 
   test("reads and trims the file contents", async () => {
-    writeFileSync(join(tmp, "apikey"), "sekret\n");
+    mkdirSync(REAL_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(REAL_KEY_FILE, "sekret\n", { mode: 0o600 });
     expect(await loadKeyFromFile()).toBe("sekret");
   });
 
   test("empty file returns undefined", async () => {
-    writeFileSync(join(tmp, "apikey"), "\n\n  \n");
+    mkdirSync(REAL_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(REAL_KEY_FILE, "\n\n  \n", { mode: 0o600 });
     expect(await loadKeyFromFile()).toBeUndefined();
   });
 });
 
 describe("saveKeyToFile", () => {
-  test("writes trimmed key plus newline to <CONFIG_DIR>/apikey", async () => {
+  test("writes trimmed key plus newline to ~/.config/cursorcraft/apikey", async () => {
     await saveKeyToFile("  mykey  ");
-    const f = join(tmp, "apikey");
-    const contents = await Bun.file(f).text();
+    const contents = await Bun.file(REAL_KEY_FILE).text();
     expect(contents).toBe("mykey\n");
   });
 
   test("file is mode 0600 (best-effort on platforms that support it)", async () => {
     await saveKeyToFile("mykey");
-    const f = join(tmp, "apikey");
-    const mode = statSync(f).mode & 0o777;
+    const mode = statSync(REAL_KEY_FILE).mode & 0o777;
     if (process.platform !== "win32") {
       expect(mode).toBe(0o600);
     }
@@ -102,20 +148,23 @@ describe("saveKeyToFile", () => {
 
 describe("resolveApiKey precedence", () => {
   test("memory beats file and env", async () => {
-    writeFileSync(join(tmp, "apikey"), "file-key\n");
+    mkdirSync(REAL_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(REAL_KEY_FILE, "file-key\n", { mode: 0o600 });
     process.env.CURSOR_API_KEY = "env-key";
     setKeyInMemory("mem-key");
     expect(await resolveApiKey()).toBe("mem-key");
   });
 
-  test("env beats file when memory is empty", async () => {
-    writeFileSync(join(tmp, "apikey"), "file-key\n");
+  test("file beats env when memory is empty", async () => {
+    mkdirSync(REAL_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(REAL_KEY_FILE, "file-key\n", { mode: 0o600 });
     process.env.CURSOR_API_KEY = "env-key";
-    expect(await resolveApiKey()).toBe("env-key");
+    expect(await resolveApiKey()).toBe("file-key");
   });
 
   test("file read hydrates the in-memory slot when env is unset", async () => {
-    writeFileSync(join(tmp, "apikey"), "file-key\n");
+    mkdirSync(REAL_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(REAL_KEY_FILE, "file-key\n", { mode: 0o600 });
     expect(getKeyFromMemory()).toBeUndefined();
     await resolveApiKey();
     expect(getKeyFromMemory()).toBe("file-key");

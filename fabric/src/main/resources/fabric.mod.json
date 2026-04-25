@@ -3,6 +3,7 @@
   "id": "cursorcraft",
   "version": "${version}",
   "name": "Cursorcraft",
+  "icon": "assets/cursorcraft/icon.png",
   "description": "Cursor 3.0-style agent UI (local sidecar WebSocket).",
   "authors": ["cursorcraft"],
   "license": "MIT",

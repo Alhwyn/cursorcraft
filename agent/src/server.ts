@@ -1,22 +1,32 @@
 /**
- * Cursorcraft bridge: WebSocket to Bun; local SDK + Cloud v1 (send/stream) + v0 (list/lifecycle).
+ * Cursorcraft bridge: WebSocket to Bun; Cloud v1 (send/stream) + v0 (list/lifecycle).
+ * Local SDK mode was removed — the bundled sidecar cannot resolve @cursor/february when
+ * Fabric extracts it, so cursorcraft is cloud-only.
  */
-import type { SDKAgent, SDKMessage } from "@cursor/february";
-import type { Run } from "@cursor/february";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveApiKey, saveKeyToFile, setKeyInMemory } from "./apiKeyStore.js";
 import {
+  clearKeyMemory,
+  deleteKeyFile,
+  resolveApiKey,
+  saveKeyToFile,
+  setKeyInMemory,
+} from "./apiKeyStore.js";
+import {
+  CursorCloudHttpError,
+  CursorCloudRateLimitError,
   CursorCloudTimeoutError,
   normalizeAgentsForClient,
   v0deleteAgent,
   v0downloadArtifact,
+  v0followUpAgent,
   v0getAgent,
   v0getConversation,
   v0listAgents,
   v0listArtifacts,
   v0listModels,
   v0listRepositories,
+  KEY_PASTE_VALIDATE_TIMEOUT_MS,
   v0getMe,
   v0stopAgent,
 } from "./cursorCloudApi.js";
@@ -43,6 +53,7 @@ type WireMsg =
   | { type: "repositories"; data: unknown }
   | { type: "v0stopOk"; id: string }
   | { type: "v0deleteOk"; id: string }
+  | { type: "followUpOk"; id: string }
   | { type: "meta"; agentId: string; runId: string }
   | { type: "error"; message: string; code?: string }
   | { type: "text"; delta: string; runId?: string }
@@ -80,6 +91,7 @@ type ClientMsg =
       type: "send";
       uuid: string;
       prompt: string;
+      /** Accepted for wire compatibility with older clients; always treated as cloud. */
       mode?: "local" | "cloud";
       model?: string;
       repos?: Array<{ url: string; startingRef?: string; prUrl?: string }>;
@@ -87,19 +99,10 @@ type ClientMsg =
       /** use this as existing cloud agent (v1 follow-up path) */
       targetAgentId?: string;
     }
-  | { type: "cancel"; uuid: string; agentId: string; runId: string; mode?: "local" | "cloud" };
+  | { type: "cancel"; uuid: string; agentId: string; runId: string; mode?: "local" | "cloud" }
+  | { type: "followUp"; uuid?: string; agentId: string; prompt: string };
 
-const localAgents = new Map<string, SDKAgent>();
-const activeLocalRunByPlayer = new Map<string, Run>();
 const cloudAgentByPlayer = new Map<string, string>();
-let februaryModulePromise: Promise<typeof import("@cursor/february")> | null = null;
-
-function getFebruaryModule(): Promise<typeof import("@cursor/february")> {
-  if (!februaryModulePromise) {
-    februaryModulePromise = import("@cursor/february");
-  }
-  return februaryModulePromise;
-}
 
 function basicAuthHeader(apiKey: string): string {
   const token = Buffer.from(`${apiKey}:`, "utf8").toString("base64");
@@ -125,85 +128,6 @@ function summarizeArgs(args: unknown): string | undefined {
     return s.length > 200 ? `${s.slice(0, 200)}…` : s;
   } catch {
     return String(args);
-  }
-}
-
-function sdkMessageToWire(ev: SDKMessage, assistantPrevByRun: Map<string, string>): WireMsg | null {
-  switch (ev.type) {
-    case "assistant": {
-      const text = ev.message.content
-        .filter((b): b is { type: "text"; text: string } => b.type === "text")
-        .map((b) => b.text)
-        .join("");
-      const prev = assistantPrevByRun.get(ev.run_id) ?? "";
-      const delta = text.startsWith(prev) ? text.slice(prev.length) : text;
-      assistantPrevByRun.set(ev.run_id, text);
-      if (!delta) return null;
-      return { type: "text", delta, runId: ev.run_id };
-    }
-    case "thinking":
-      return { type: "thinking", delta: ev.text, runId: ev.run_id };
-    case "tool_call":
-      return {
-        type: "tool",
-        name: ev.name,
-        status: ev.status,
-        argsSummary: summarizeArgs(ev.args),
-        runId: ev.run_id,
-      };
-    case "status":
-      return { type: "status", status: ev.status, runId: ev.run_id };
-    default:
-      return null;
-  }
-}
-
-async function handleLocalSend(
-  ws: Bun.ServerWebSocket<{ uuid?: string }>,
-  apiKey: string,
-  uuid: string,
-  prompt: string,
-  modelId: string,
-) {
-  let Agent: (typeof import("@cursor/february"))["Agent"];
-  try {
-    ({ Agent } = await getFebruaryModule());
-  } catch (e) {
-    send(ws, {
-      type: "error",
-      code: "local_sdk_unavailable",
-      message: `Local mode is unavailable in this sidecar runtime: ${toErrorMessage(e, "could not load @cursor/february")}`,
-    });
-    return;
-  }
-  const cwd = process.env.CURSORCRAFT_LOCAL_CWD ?? join(__dirname, "..", "..");
-  let agent = localAgents.get(uuid);
-  if (!agent) {
-    agent = Agent.create({
-      apiKey,
-      model: { id: modelId },
-      local: { cwd },
-    });
-    localAgents.set(uuid, agent);
-  }
-  const assistantPrevByRun = new Map<string, string>();
-  const run = await agent.send(prompt);
-  activeLocalRunByPlayer.set(uuid, run);
-  try {
-    for await (const ev of run.stream()) {
-      const out = sdkMessageToWire(ev, assistantPrevByRun);
-      if (out) send(ws, out);
-    }
-    const r = await run.wait();
-    send(ws, {
-      type: "done",
-      status: r.status,
-      runId: run.id,
-      durationMs: r.durationMs,
-      usage: undefined,
-    });
-  } finally {
-    activeLocalRunByPlayer.delete(uuid);
   }
 }
 
@@ -310,6 +234,62 @@ async function streamCloudRun(
   flush();
 }
 
+function sendApiError(ws: Bun.ServerWebSocket<{ uuid?: string }>, e: unknown) {
+  if (e instanceof CursorCloudHttpError && (e.status === 401 || e.status === 403)) {
+    clearKeyMemory();
+    void deleteKeyFile();
+    send(ws, {
+      type: "error",
+      code: "invalid_key",
+      message: "Cursor API rejected the key. Paste a valid API key.",
+    });
+    return;
+  }
+  if (e instanceof CursorCloudRateLimitError) {
+    const secs = e.retryAfterMs != null ? Math.max(1, Math.ceil(e.retryAfterMs / 1000)) : null;
+    send(ws, {
+      type: "error",
+      code: "rate_limited",
+      message: secs != null
+        ? `Cursor API rate limit hit. Retry in ~${secs}s.`
+        : "Cursor API rate limit hit. Please slow down and try again.",
+    });
+    return;
+  }
+  if (e instanceof CursorCloudTimeoutError) {
+    send(ws, {
+      type: "error",
+      code: "cursor_api_timeout",
+      message: "Timed out reaching Cursor API. Check network/proxy and try again.",
+    });
+    return;
+  }
+  if (isLikelyNetworkError(e)) {
+    send(ws, {
+      type: "error",
+      code: "cursor_api_network_error",
+      message: "Could not reach Cursor API. Check internet/proxy and sidecar logs.",
+    });
+    return;
+  }
+  send(ws, {
+    type: "error",
+    message: e instanceof Error ? e.message : String(e),
+  });
+}
+
+function startCloudRunStream(
+  ws: Bun.ServerWebSocket<{ uuid?: string }>,
+  apiKey: string,
+  agentId: string,
+  runId: string,
+) {
+  const assistantPrevByRun = new Map<string, string>();
+  void streamCloudRun(ws, apiKey, agentId, runId, assistantPrevByRun).catch((e) => {
+    sendApiError(ws, e);
+  });
+}
+
 function parseReposFromEnv(): Array<{ url: string; startingRef?: string }> | undefined {
   const raw = process.env.CURSOR_CLOUD_REPOS?.trim();
   if (!raw) return undefined;
@@ -326,7 +306,6 @@ async function handleCloudSend(
   autoCreatePR: boolean | undefined,
   existingAgentId: string | undefined,
 ) {
-  const assistantPrevByRun = new Map<string, string>();
   const headers = {
     "Content-Type": "application/json",
     Authorization: basicAuthHeader(apiKey),
@@ -383,7 +362,7 @@ async function handleCloudSend(
     send(ws, { type: "meta", agentId, runId });
   }
 
-  await streamCloudRun(ws, apiKey, agentId!, runId, assistantPrevByRun);
+  startCloudRunStream(ws, apiKey, agentId!, runId);
 }
 
 async function handleCancel(
@@ -391,24 +370,31 @@ async function handleCancel(
   apiKey: string,
   msg: Extract<ClientMsg, { type: "cancel" }>,
 ) {
-  const mode = msg.mode ?? "local";
-  if (mode === "cloud") {
-    const res = await fetch(
-      `${API_V1}/agents/${encodeURIComponent(msg.agentId)}/runs/${encodeURIComponent(msg.runId)}/cancel`,
-      {
-        method: "POST",
-        headers: { Authorization: basicAuthHeader(apiKey) },
-      },
-    );
-    if (!res.ok) send(ws, { type: "error", message: await res.text(), code: String(res.status) });
+  const res = await fetch(
+    `${API_V1}/agents/${encodeURIComponent(msg.agentId)}/runs/${encodeURIComponent(msg.runId)}/cancel`,
+    {
+      method: "POST",
+      headers: { Authorization: basicAuthHeader(apiKey) },
+    },
+  );
+  if (!res.ok) send(ws, { type: "error", message: await res.text(), code: String(res.status) });
+}
+
+async function handleFollowUp(
+  ws: Bun.ServerWebSocket<{ uuid?: string }>,
+  apiKey: string,
+  msg: Extract<ClientMsg, { type: "followUp" }>,
+) {
+  const prompt = msg.prompt.trim();
+  if (!msg.agentId || !prompt) {
+    send(ws, { type: "error", message: "followUp: missing agentId or prompt" });
     return;
   }
-  const run = activeLocalRunByPlayer.get(msg.uuid);
-  if (run?.supports("cancel")) {
-    await run.cancel();
-    return;
+  const r = await v0followUpAgent(apiKey, msg.agentId, prompt);
+  if (msg.uuid) {
+    cloudAgentByPlayer.set(msg.uuid, msg.agentId);
   }
-  send(ws, { type: "error", message: "no active local run to cancel" });
+  send(ws, { type: "followUpOk", id: r.id });
 }
 
 function isRecord(x: unknown): x is Record<string, unknown> {
@@ -485,14 +471,14 @@ Bun.serve<{ uuid?: string }>({
           send(ws, { type: "error", code: "bad_key", message: "empty key" });
           return;
         }
-        const validationStartMs = Date.now();
-        console.log("cursorcraft: validating API key with Cursor /v0/me");
         try {
-          await v0getMe(key);
+          await v0getMe(key, KEY_PASTE_VALIDATE_TIMEOUT_MS);
         } catch (e) {
-          const elapsedMs = Date.now() - validationStartMs;
+          if (e instanceof CursorCloudHttpError && (e.status === 401 || e.status === 403)) {
+            send(ws, { type: "error", code: "invalid_key", message: e.message || "key rejected" });
+            return;
+          }
           if (e instanceof CursorCloudTimeoutError) {
-            console.warn(`cursorcraft: API key validation timed out after ${elapsedMs}ms`);
             send(ws, {
               type: "error",
               code: "cursor_api_timeout",
@@ -500,8 +486,15 @@ Bun.serve<{ uuid?: string }>({
             });
             return;
           }
+          if (e instanceof CursorCloudRateLimitError) {
+            send(ws, {
+              type: "error",
+              code: "rate_limited",
+              message: "Cursor API rate limit hit while validating key. Retry in a minute.",
+            });
+            return;
+          }
           if (isLikelyNetworkError(e)) {
-            console.warn(`cursorcraft: API key validation network error after ${elapsedMs}ms: ${toErrorMessage(e, "network error")}`);
             send(ws, {
               type: "error",
               code: "cursor_api_network_error",
@@ -509,9 +502,6 @@ Bun.serve<{ uuid?: string }>({
             });
             return;
           }
-          console.warn(
-            `cursorcraft: API key validation rejected after ${elapsedMs}ms: ${toErrorMessage(e, "invalid key")}`,
-          );
           send(ws, {
             type: "error",
             code: "invalid_key",
@@ -519,13 +509,22 @@ Bun.serve<{ uuid?: string }>({
           });
           return;
         }
-        console.log(`cursorcraft: API key validated in ${Date.now() - validationStartMs}ms`);
-        setKeyInMemory(key);
         try {
           await saveKeyToFile(key);
+          setKeyInMemory(key);
         } catch (e) {
-          console.warn(`cursorcraft: validated key could not be saved to file: ${toErrorMessage(e, "save failed")}`);
-          send(ws, { type: "error", message: toErrorMessage(e, "could not save key file") });
+          console.warn(`cursorcraft: could not save key file: ${toErrorMessage(e, "save failed")}`);
+          clearKeyMemory();
+          try {
+            await deleteKeyFile();
+          } catch {
+            // ignore
+          }
+          send(ws, {
+            type: "error",
+            code: "save_failed",
+            message: toErrorMessage(e, "could not save key file"),
+          });
           return;
         }
         send(ws, { type: "keyOk" });
@@ -630,35 +629,32 @@ Bun.serve<{ uuid?: string }>({
             await handleCancel(ws, apiKey, msg as Extract<ClientMsg, { type: "cancel" }>);
             return;
           }
+          case "followUp": {
+            await handleFollowUp(ws, apiKey, msg as Extract<ClientMsg, { type: "followUp" }>);
+            return;
+          }
           case "send": {
             const s = msg as {
               type: "send";
               uuid: string;
               prompt: string;
-              mode?: "local" | "cloud";
               model?: string;
               repos?: Array<{ url: string; startingRef?: string; prUrl?: string }>;
               autoCreatePR?: boolean;
               targetAgentId?: string;
             };
-            const mode = s.mode ?? "local";
             const model = s.model ?? "composer-2";
-            const fromMap = cloudAgentByPlayer.get(s.uuid);
-            const existing = s.targetAgentId || fromMap;
-            if (mode === "cloud") {
-              await handleCloudSend(
-                ws,
-                apiKey,
-                s.uuid,
-                s.prompt,
-                model,
-                s.repos,
-                s.autoCreatePR,
-                existing,
-              );
-            } else {
-              await handleLocalSend(ws, apiKey, s.uuid, s.prompt, model);
-            }
+            const existing = s.targetAgentId || cloudAgentByPlayer.get(s.uuid);
+            await handleCloudSend(
+              ws,
+              apiKey,
+              s.uuid,
+              s.prompt,
+              model,
+              s.repos,
+              s.autoCreatePR,
+              existing,
+            );
             return;
           }
           default: {
@@ -671,10 +667,7 @@ Bun.serve<{ uuid?: string }>({
           }
         }
       } catch (e) {
-        send(ws, {
-          type: "error",
-          message: e instanceof Error ? e.message : String(e),
-        });
+        sendApiError(ws, e);
       }
     },
   },

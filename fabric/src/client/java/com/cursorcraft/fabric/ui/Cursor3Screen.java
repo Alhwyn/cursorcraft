@@ -2,9 +2,10 @@ package com.cursorcraft.fabric.ui;
 
 import com.cursorcraft.fabric.CursorcraftConfig;
 import com.cursorcraft.fabric.net.AgentSocket;
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonElement;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -13,6 +14,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -33,14 +36,11 @@ public final class Cursor3Screen extends Screen {
     /** Composer-style “pending review” strip under the header (badge + actions). */
     private static final int REVIEW_STRIP_HEIGHT = 30;
     private static final int REVIEW_BADGE_BG = 0xFF3D4F6B;
-    private static final long KEY_VALIDATION_TIMEOUT_MS = 15_000L;
+    private static final int CONNECT_RESPONSE_TIMEOUT_TICKS = 20 * 20;
     private static final int CHAT_LABEL_ROW = 14;
-    private static final int API_KEY_BUTTON_H = 20;
-    private static final int API_KEY_BUTTON_W = 110;
-    /** Filled behind title + key lines + API key button; avoids text bleeding into the transcript. */
-    private static final int HEADER_BAND_BG = 0xE016181C;
-    private static final String API_KEY_HINT =
-            "Set CURSOR_API_KEY in .env or use the API key button below.";
+    /** How many repos we keep at the top of the picker under "Recent". */
+    private static final int REPO_MENU_RECENT_MAX = 3;
+    private static final String ADD_REPOS_URL = "https://cursor.com/integrations/github";
 
     private static final String[] MODELS = {
         "default", "composer-2", "gpt-5.2", "claude-4-sonnet-thinking",
@@ -49,30 +49,39 @@ public final class Cursor3Screen extends Screen {
     private final AgentSocket socket = new AgentSocket();
     private EditBox apiKeyBox;
     private EditBox promptBox;
-    private EditBox cloudRepoBox;
-    private EditBox cloudRefBox;
     private Button connectBtn;
+    private Button closeSettingsBtn;
     private Button planChip;
     private Button modelChip;
-    private Button modeChip;
     private Button sendBtn;
-    private Button stopBtn;
-    private Button endAgentBtn;
-    private Button deleteAgentBtn;
+    private Button followUpBtn;
     private Button refreshAgentsBtn;
     private Button nextPageBtn;
-    /** Opens Connect / paste key flow (main shell only). */
-    private Button apiKeyOpenBtn;
+    /** Opens the Settings modal (API key + account status). Replaces the old center banner. */
+    private Button settingsBtn;
+    /** "+" next to Agents header — resets local UI state for a fresh cloud agent. */
+    private Button newAgentBtn;
+    /** Chip button showing the selected repo; opens the searchable popup on click. */
+    private Button repoChip;
+    /** Chip button showing the selected ref; opens a tiny inline edit popup. */
+    private Button refChip;
 
-    private boolean planMode = true;
+    private boolean planMode = false;
     private int modelIndex = 0;
     /** setup = paste API key (when sidecar has no key). */
     private boolean setupMode = false;
+    /** True while waiting for keyOk/error after sending setApiKey. */
+    private boolean keyVerificationPending = false;
+    /** Keep latest submitted key in field while waiting. */
+    private String lastSubmittedApiKey = "";
     private boolean sidecarKeyConfigured = false;
 
     private final List<String> transcript = new ArrayList<>();
     private final StringBuilder streamBuf = new StringBuilder();
     private String thinkingLine = "";
+    /** In-flight AI activity (thinking + tool calls + code-gen progress) rendered inline in the chat. */
+    private final List<String> activityLines = new ArrayList<>();
+    private static final int ACTIVITY_MAX = 24;
     private int transcriptScroll = 0;
 
     private String connectionStatus = "…";
@@ -87,20 +96,65 @@ public final class Cursor3Screen extends Screen {
     private String lastRunId = "";
     private String cloudAgentId = "";
     private final List<String> toolLines = new ArrayList<>();
-    private final List<String> artifactLines = new ArrayList<>();
     private String agentsNextCursor = "";
-    private long keyValidationStartedAtMs = 0L;
+    /** Fields from GET /v0/agents/{id} — see https://cursor.com/docs/cloud-agent/api/endpoints#agent-status */
+    private String agentProfileName = "";
+    private String agentProfileStatus = "";
+    private String agentProfileSummary = "";
+    private String agentProfileCreatedAt = "";
+    private String agentProfileTargetUrl = "";
+    private String agentProfilePrUrl = "";
     private boolean haveSeenReady;
     private boolean sentInitialPing;
+    private boolean connectResponseArmed;
+    private int connectResponseTicksLeft = -1;
 
     private final List<AgentItem> agents = new ArrayList<>();
+    private final List<RepoItem> repositories = new ArrayList<>();
     private int selectedAgentIndex = -1;
+    /** Docs rate-limit: /v0/repositories is 1/min/user. Gate client-side so ↻ spam can't trip it. */
+    private long lastRepoRequestMs = 0L;
+    private static final long REPO_REQUEST_MIN_INTERVAL_MS = 60_000L;
 
     private int trLeft, trTop, trRight, trBottom;
     private int transcriptInnerTop;
     private int transcriptMaxScroll;
     private int agentColLeft, agentColRight, agentListTop, agentListBottom;
     private int lineHeight = 9;
+
+    private int leftScroll = 0;
+    private int leftMaxScroll = 0;
+    private int rightScroll = 0;
+    private int rightMaxScroll = 0;
+    private int rightPaneLeft, rightPaneRight, rightPaneTop, rightPaneBottom;
+    private int rightInnerTop;
+    /** Hit regions for the "Review on GitHub" and "Open in Cursor" buttons on the right pane. */
+    private int prBtnL, prBtnR, prBtnT, prBtnB;
+    private int cursorBtnL, cursorBtnR, cursorBtnT, cursorBtnB;
+    /** Row mapping for left-pane hit testing — rebuilt each frame after rendering. */
+    private final List<LeftRow> leftRows = new ArrayList<>();
+
+    // --- Repo picker popup state ---
+    private boolean repoMenuOpen;
+    private String repoQuery = "";
+    private EditBox repoSearchBox;
+    private int repoMenuL, repoMenuR, repoMenuT, repoMenuB;
+    private int repoMenuScroll;
+    private int repoMenuMaxScroll;
+    /** Hit rows painted for the open repo menu — (y0, y1, url). `null` url = header / no-op. */
+    private final List<RepoMenuRow> repoMenuRows = new ArrayList<>();
+    /** Action footer rows in the repo menu. */
+    private int repoMenuRefreshT, repoMenuRefreshB;
+    private int repoMenuAddT, repoMenuAddB;
+    /** Most-recently selected repo urls (MRU) used for persisted ordering. */
+    private final java.util.Deque<String> repoRecent = new java.util.ArrayDeque<>();
+
+    // --- Ref picker popup state ---
+    private boolean refMenuOpen;
+    private EditBox refEditBox;
+    private Button refMainBtn;
+    private Button refOkBtn;
+    private int refMenuL, refMenuR, refMenuT, refMenuB;
 
     private boolean reviewBannerVisible;
     private int reviewBadgeCount;
@@ -120,6 +174,7 @@ public final class Cursor3Screen extends Screen {
         clearWidgets();
         super.init();
         lineHeight = font.lineHeight + 1;
+        loadRepoRecent();
 
         socket.setHandler(this::onWire);
         if (!socket.isConnected()) {
@@ -150,20 +205,41 @@ public final class Cursor3Screen extends Screen {
     private void initSetupWidgets() {
         int w = Math.min(280, this.width - 40);
         int cx = this.width / 2 - w / 2;
-        int cy = this.height / 2 - 50;
+        int cy = this.height / 2 - 70;
 
-        connectionStatus = "Enter your Cursor API key (stored only in the sidecar on this PC).";
+        if (!keyVerificationPending && !sidecarKeyConfigured) {
+            connectionStatus = "Enter your Cursor API key (stored only in the sidecar on this PC).";
+        }
         apiKeyBox = new EditBox(font, cx, cy + 10, w, 18, Component.literal("API key"));
         apiKeyBox.setMaxLength(512);
         apiKeyBox.setHint(Component.literal("Cursor API key"));
+        if (!lastSubmittedApiKey.isEmpty()) {
+            apiKeyBox.setValue(lastSubmittedApiKey);
+        }
 
+        int halfW = sidecarKeyConfigured ? (w - 6) / 2 : w;
         connectBtn = Button.builder(Component.literal("Connect"), b -> doConnect())
-                .bounds(cx, cy + 36, w, 20)
+                .bounds(cx, cy + 36, halfW, 20)
                 .build();
-        connectBtn.active = socket.isConnected();
+        connectBtn.active = socket.isConnected() && !keyVerificationPending;
+
+        if (sidecarKeyConfigured) {
+            closeSettingsBtn = Button.builder(Component.literal("Close"), b -> {
+                        setupMode = false;
+                        keyVerificationPending = false;
+                        lastSubmittedApiKey = "";
+                        init();
+                    })
+                    .bounds(cx + halfW + 6, cy + 36, w - halfW - 6, 20)
+                    .build();
+            closeSettingsBtn.active = sidecarKeyConfigured;
+        } else {
+            closeSettingsBtn = null;
+        }
 
         addRenderableWidget(apiKeyBox);
         addRenderableWidget(connectBtn);
+        if (closeSettingsBtn != null) addRenderableWidget(closeSettingsBtn);
     }
 
     private void doConnect() {
@@ -185,9 +261,49 @@ public final class Cursor3Screen extends Screen {
             connectionStatus = "Key cannot be empty.";
             return;
         }
-        connectionStatus = "Validating…";
-        keyValidationStartedAtMs = System.currentTimeMillis();
-        socket.sendSetApiKey(k);
+        lastSubmittedApiKey = k;
+        connectionStatus = "Sending to sidecar…";
+        if (!socket.sendSetApiKey(k)) {
+            keyVerificationPending = false;
+            cancelConnectResponseTimer();
+            connectionStatus =
+                    "Not connected to sidecar (message not sent). Check Bun/sidecar on "
+                            + CursorcraftConfig.INSTANCE.host
+                            + ":"
+                            + CursorcraftConfig.INSTANCE.port
+                            + ".";
+            return;
+        }
+        keyVerificationPending = true;
+        startConnectResponseTimer();
+        if (connectBtn != null) connectBtn.active = false;
+    }
+
+    private void startConnectResponseTimer() {
+        connectResponseArmed = true;
+        connectResponseTicksLeft = CONNECT_RESPONSE_TIMEOUT_TICKS;
+    }
+
+    private void cancelConnectResponseTimer() {
+        connectResponseArmed = false;
+        connectResponseTicksLeft = -1;
+    }
+
+    private void onConnectResponseTimeout() {
+        if (!connectResponseArmed) return;
+        cancelConnectResponseTimer();
+        if (!isStillOpen() || !setupMode) return;
+        keyVerificationPending = false;
+        sidecarKeyConfigured = false;
+        apiKeyStatusLine = "API key: not set";
+        accountLabel = "";
+        connectionStatus =
+                "No sidecar reply after 20s. Check sidecar log and retry ("
+                        + CursorcraftConfig.INSTANCE.host
+                        + ":"
+                        + CursorcraftConfig.INSTANCE.port
+                        + ").";
+        init();
     }
 
     private void initMainWidgets() {
@@ -195,40 +311,25 @@ public final class Cursor3Screen extends Screen {
         int bottomY = L.bottomY;
         int centerLeft = L.centerLeft;
         int centerRight = L.centerRight;
-        int centerW = L.centerW;
 
-        cloudRepoBox = new EditBox(
-                font,
-                centerLeft + 4,
-                L.repoRowY,
-                Math.max(80, centerW - 200),
-                16,
-                Component.literal("Repo"));
-        cloudRepoBox.setMaxLength(2048);
-        cloudRepoBox.setValue(
-                CursorcraftConfig.INSTANCE.cloudRepo == null
-                        ? ""
-                        : CursorcraftConfig.INSTANCE.cloudRepo);
-        cloudRepoBox.setHint(Component.literal("https://github.com/org/repo"));
-        boolean cloud = isCloud();
-        cloudRepoBox.setVisible(cloud);
-        if (!cloud) cloudRepoBox.setX(Integer.MIN_VALUE);
+        int repoChipW = Math.max(100, Math.min(180, L.centerW - 120));
+        repoChip = Button.builder(Component.literal(repoChipLabel()), b -> toggleRepoMenu())
+                .bounds(centerLeft + 4, L.repoRowY, repoChipW, 16)
+                .build();
 
-        cloudRefBox = new EditBox(font, centerRight - 100, L.repoRowY, 90, 16, Component.literal("Ref"));
-        cloudRefBox.setMaxLength(200);
-        cloudRefBox.setValue(
-                CursorcraftConfig.INSTANCE.cloudRef == null || CursorcraftConfig.INSTANCE.cloudRef.isEmpty()
-                        ? "main"
-                        : CursorcraftConfig.INSTANCE.cloudRef);
-        cloudRefBox.setVisible(cloud);
-        if (!cloud) cloudRefBox.setX(Integer.MIN_VALUE);
+        int refChipW = 90;
+        refChip = Button.builder(Component.literal(refChipLabel()), b -> toggleRefMenu())
+                .bounds(centerLeft + 4 + repoChipW + 6, L.repoRowY, refChipW, 16)
+                .build();
 
-        int bx = centerRight - 240;
+        int bx = centerRight - 132;
+        int promptWidth = Math.max(80, bx - 8 - (centerLeft + 4));
+
         promptBox = new EditBox(
                 font,
                 centerLeft + 4,
                 bottomY + 18,
-                Math.max(120, centerW - 300),
+                promptWidth,
                 18,
                 Component.literal("Prompt"));
         promptBox.setMaxLength(32_000);
@@ -243,50 +344,34 @@ public final class Cursor3Screen extends Screen {
                 .bounds(bx, bottomY + 16, 56, 20)
                 .build();
 
-        modelChip = Button.builder(Component.literal(labelModel()), b -> {
+        modelChip = Button.builder(Component.literal("..."), b -> {
                     modelIndex = (modelIndex + 1) % MODELS.length;
-                    b.setMessage(Component.literal(labelModel()));
                     CursorcraftConfig.INSTANCE.model = MODELS[modelIndex % MODELS.length];
                     CursorcraftConfig.save();
+                    b.setTooltip(Tooltip.create(Component.literal(modelTooltip())));
                 })
-                .bounds(bx + 56, bottomY + 16, 120, 20)
+                .bounds(bx + 60, bottomY + 16, 20, 20)
+                .tooltip(Tooltip.create(Component.literal(modelTooltip())))
                 .build();
 
-        modeChip = Button.builder(Component.literal(modeLabel()), b -> {
-                    if ("local".equals(CursorcraftConfig.INSTANCE.mode)) {
-                        CursorcraftConfig.INSTANCE.mode = "cloud";
+        followUpBtn = Button.builder(Component.literal("+"), b -> doFollowUp())
+                .bounds(bx + 84, bottomY + 16, 20, 20)
+                .tooltip(Tooltip.create(Component.literal("Send follow-up while running")))
+                .build();
+
+        sendBtn = Button.builder(Component.literal(sendButtonLabel()), b -> {
+                    if (isRunActive()) {
+                        doStop();
                     } else {
-                        CursorcraftConfig.INSTANCE.mode = "local";
-                    }
-                    b.setMessage(Component.literal(modeLabel()));
-                    CursorcraftConfig.save();
-                    reinitModeLayout();
-                })
-                .bounds(bx - 64, bottomY + 16, 56, 20)
-                .build();
-
-        sendBtn = Button.builder(Component.literal("Send"), b -> doSend())
-                .bounds(bx + 200, bottomY + 16, 48, 20)
-                .build();
-
-        stopBtn = Button.builder(Component.literal("Stop run"), b -> doStop())
-                .bounds(bx + 252, bottomY + 16, 56, 20)
-                .build();
-
-        endAgentBtn = Button.builder(Component.literal("End agent"), b -> {
-                    if (selectedAgent() != null) socket.sendStopV0(selectedAgent().id);
-                })
-                .bounds(bx + 312, bottomY + 16, 64, 20)
-                .build();
-
-        deleteAgentBtn = Button.builder(Component.literal("Delete"), b -> {
-                    if (selectedAgent() != null) {
-                        socket.sendDeleteV0(selectedAgent().id);
-                        agents.clear();
-                        selectedAgentIndex = -1;
+                        doSend();
                     }
                 })
-                .bounds(bx + 380, bottomY + 16, 48, 20)
+                .bounds(bx + 108, bottomY + 16, 20, 20)
+                .build();
+
+        newAgentBtn = Button.builder(Component.literal("+"), b -> startNewAgent())
+                .bounds(L.leftColRight - 62, L.top + 4, 14, 14)
+                .tooltip(Tooltip.create(Component.literal("New agent")))
                 .build();
 
         refreshAgentsBtn = Button.builder(Component.literal("↻"), b -> requestAgentsPage(null))
@@ -301,40 +386,32 @@ public final class Cursor3Screen extends Screen {
                 .bounds(L.leftColRight - 44, L.top + 4, 20, 14)
                 .build();
 
-        int maxHeaderPx = centerHeaderMaxPx(L);
-        int headerTextH = measureCenterHeaderTextOnlyHeight(maxHeaderPx);
-        int btnX = L.pad + L.leftW + 8;
-        int buttonY = L.top + 8 + headerTextH + 6;
-        apiKeyOpenBtn = Button.builder(Component.literal("API key…"), b -> {
+        int settingsW = 68;
+        settingsBtn = Button.builder(Component.literal("Settings"), b -> {
                     setupMode = true;
                     init();
                 })
-                .bounds(btnX, buttonY, API_KEY_BUTTON_W, API_KEY_BUTTON_H)
+                .bounds(centerRight - settingsW, L.top + 2, settingsW, 16)
                 .build();
 
-        addRenderableWidget(cloudRepoBox);
-        addRenderableWidget(cloudRefBox);
+        addRenderableWidget(repoChip);
+        addRenderableWidget(refChip);
         addRenderableWidget(promptBox);
         addRenderableWidget(planChip);
         addRenderableWidget(modelChip);
-        addRenderableWidget(modeChip);
+        addRenderableWidget(followUpBtn);
         addRenderableWidget(sendBtn);
-        addRenderableWidget(stopBtn);
-        addRenderableWidget(endAgentBtn);
-        addRenderableWidget(deleteAgentBtn);
+        addRenderableWidget(newAgentBtn);
         addRenderableWidget(refreshAgentsBtn);
         addRenderableWidget(nextPageBtn);
-        addRenderableWidget(apiKeyOpenBtn);
-        if (!isCloud()) {
-            endAgentBtn.active = false;
-            deleteAgentBtn.active = false;
-        }
+        addRenderableWidget(settingsBtn);
 
         planChip.setMessage(Component.literal(planModeChipButtonLabel()));
-        modelChip.setMessage(Component.literal(labelModel()));
-        modeChip.setMessage(Component.literal(modeLabel()));
+        modelChip.setTooltip(Tooltip.create(Component.literal(modelTooltip())));
+        refreshSendButton();
         if (sidecarKeyConfigured) {
             requestAgentsPage(null);
+            requestRepositoriesIfAllowed();
             socket.sendMe();
         }
         if (socket.isConnected()) {
@@ -345,27 +422,24 @@ public final class Cursor3Screen extends Screen {
         }
     }
 
-    private void reinitModeLayout() {
-        if (setupMode) return;
-        int idx = modelIndex;
-        String pm = CursorcraftConfig.INSTANCE.mode;
-        init();
-        modelIndex = idx;
-        if (pm != null) CursorcraftConfig.INSTANCE.mode = pm;
-    }
-
     private void requestAgentsPage(String cursor) {
-        if (!isCloud() || !sidecarKeyConfigured) return;
+        if (!sidecarKeyConfigured) return;
         connectionStatus = "Loading agents…";
         socket.sendListAgents(25, cursor);
     }
 
-    private boolean isCloud() {
-        return "cloud".equals(CursorcraftConfig.INSTANCE.mode);
+    /** /v0/repositories is 1/user/minute per docs; throttle here so re-init / ↻ won't spam it. */
+    private void requestRepositoriesIfAllowed() {
+        if (!sidecarKeyConfigured) return;
+        long now = System.currentTimeMillis();
+        if (now - lastRepoRequestMs < REPO_REQUEST_MIN_INTERVAL_MS) return;
+        lastRepoRequestMs = now;
+        socket.sendListRepositories();
     }
 
-    private String modeLabel() {
-        return isCloud() ? "Cloud" : "Local";
+    /** Kept as true constant — local mode was removed, cursorcraft is cloud-only. */
+    private boolean isCloud() {
+        return true;
     }
 
     private String labelModel() {
@@ -374,9 +448,42 @@ public final class Cursor3Screen extends Screen {
         return m;
     }
 
-    /** Shown on the plan chip: Plan = sendPrompt adds [Plan mode] prefix; Ask = no prefix. */
+    /** Claude-style model picker hint: shown when hovering the "..." chip. */
+    private String modelTooltip() {
+        return "Model: " + MODELS[modelIndex % MODELS.length] + "\nClick to switch";
+    }
+
+    /** True while a run is streaming, thinking, or in a non-terminal status. */
+    private boolean isRunActive() {
+        if (streamBuf.length() > 0) return true;
+        if (!thinkingLine.isEmpty()) return true;
+        if (runStatus == null || runStatus.isBlank()) return false;
+        String u = runStatus.toUpperCase(Locale.ROOT);
+        if (u.equals("—") || u.equals("-")) return false;
+        if (u.contains("DONE") || u.contains("COMPLETE")) return false;
+        if (u.contains("FAIL") || u.contains("ERROR") || u.contains("ABORT")) return false;
+        if (u.contains("CANCEL") || u.contains("STOPPED") || u.contains("DELETED")) return false;
+        return true;
+    }
+
+    private String sendButtonLabel() {
+        return isRunActive() ? "■" : "↑";
+    }
+
+    private void refreshSendButton() {
+        if (sendBtn != null) {
+            sendBtn.setMessage(Component.literal(sendButtonLabel()));
+        }
+        if (followUpBtn != null) {
+            boolean canFollowUp = isRunActive() && cloudAgentId != null && !cloudAgentId.isBlank();
+            followUpBtn.visible = canFollowUp;
+            followUpBtn.active = canFollowUp;
+        }
+    }
+
+    /** Shown on the plan chip: Plan = sendPrompt adds [Plan mode] prefix; Agent = no prefix (default). */
     private String planModeChipButtonLabel() {
-        return planMode ? "Plan" : "Ask";
+        return planMode ? "Plan" : "Agent";
     }
 
     private AgentItem selectedAgent() {
@@ -400,16 +507,17 @@ public final class Cursor3Screen extends Screen {
         transcript.add("");
         streamBuf.setLength(0);
         thinkingLine = "";
+        activityLines.clear();
         clearReviewBanner();
         promptBox.setValue("");
         String tid = (isCloud() && selectedAgent() != null) ? selectedAgent().id : "";
-        String cr = cloudRepoBox != null ? cloudRepoBox.getValue() : "";
-        String cref = cloudRefBox != null ? cloudRefBox.getValue() : "main";
-        if (isCloud()) {
-            CursorcraftConfig.INSTANCE.cloudRepo = cr;
-            CursorcraftConfig.INSTANCE.cloudRef = cref;
-            CursorcraftConfig.save();
-        }
+        String cr = CursorcraftConfig.INSTANCE.cloudRepo == null
+                ? ""
+                : CursorcraftConfig.INSTANCE.cloudRepo;
+        String cref = (CursorcraftConfig.INSTANCE.cloudRef == null
+                        || CursorcraftConfig.INSTANCE.cloudRef.isEmpty())
+                ? "main"
+                : CursorcraftConfig.INSTANCE.cloudRef;
         socket.sendPrompt(
                 clientUuid(),
                 text,
@@ -420,6 +528,25 @@ public final class Cursor3Screen extends Screen {
                 cr,
                 cref);
         transcriptScroll = 0;
+        runStatus = "running";
+        notifyLocalPlayer("§eCursorcraft: agent is running...");
+        refreshSendButton();
+    }
+
+    private void doFollowUp() {
+        if (promptBox == null) return;
+        if (cloudAgentId == null || cloudAgentId.isBlank()) return;
+        String text = promptBox.getValue().trim();
+        if (text.isEmpty()) return;
+        transcript.add("§fYou §8· §7" + text.replace("\n", " "));
+        transcript.add("");
+        clearReviewBanner();
+        promptBox.setValue("");
+        socket.sendFollowUp(clientUuid(), cloudAgentId, text, planMode);
+        transcriptScroll = 0;
+        connectionStatus = "Follow-up sent…";
+        notifyLocalPlayer("§eCursorcraft: agent is running...");
+        refreshSendButton();
     }
 
     private void doStop() {
@@ -436,19 +563,20 @@ public final class Cursor3Screen extends Screen {
         switch (type) {
             case "ready" -> {
                 haveSeenReady = true;
-                keyValidationStartedAtMs = 0L;
+                if (keyVerificationPending) {
+                    return;
+                }
                 if (o.has("apiKeyConfigured")
                         && o.get("apiKeyConfigured").getAsBoolean()) {
                     sidecarKeyConfigured = true;
                     apiKeyStatusLine = "API key: OK (sidecar)";
-                    connectionStatus = isCloud() ? "Connected (cloud)" : "Connected (local)";
+                    connectionStatus = "Connected (cloud)";
                     if (setupMode) {
                         setupMode = false;
                         init();
                     } else {
-                        if (isCloud()) {
-                            requestAgentsPage(null);
-                        }
+                        requestAgentsPage(null);
+                        requestRepositoriesIfAllowed();
                         socket.sendMe();
                     }
                 } else {
@@ -461,7 +589,9 @@ public final class Cursor3Screen extends Screen {
             }
             case "keyOk" -> {
                 haveSeenReady = true;
-                keyValidationStartedAtMs = 0L;
+                cancelConnectResponseTimer();
+                keyVerificationPending = false;
+                lastSubmittedApiKey = "";
                 sidecarKeyConfigured = true;
                 apiKeyStatusLine = "API key: OK (sidecar)";
                 connectionStatus = "Key saved. Loading…";
@@ -491,12 +621,24 @@ public final class Cursor3Screen extends Screen {
             case "agentProfile" -> {
                 profileRefDisplay = "";
                 profileBranchDisplay = "";
+                agentProfileName = "";
+                agentProfileStatus = "";
+                agentProfileSummary = "";
+                agentProfileCreatedAt = "";
+                agentProfileTargetUrl = "";
+                agentProfilePrUrl = "";
                 if (o.has("data") && o.get("data").isJsonObject()) {
                     JsonObject d = o.getAsJsonObject("data");
                     String id = g(d, "id");
+                    agentProfileName = g(d, "name");
+                    agentProfileStatus = g(d, "status");
+                    agentProfileSummary = g(d, "summary");
+                    agentProfileCreatedAt = g(d, "createdAt");
                     if (d.has("target") && d.get("target").isJsonObject()) {
                         JsonObject t = d.getAsJsonObject("target");
                         profileBranchDisplay = g(t, "branchName");
+                        agentProfileTargetUrl = g(t, "url");
+                        agentProfilePrUrl = g(t, "prUrl");
                     }
                     if (d.has("source") && d.get("source").isJsonObject()) {
                         JsonObject s = d.getAsJsonObject("source");
@@ -510,19 +652,35 @@ public final class Cursor3Screen extends Screen {
                         JsonObject s = d.getAsJsonObject("source");
                         String rUrl = g(s, "repository");
                         if (rUrl.isEmpty()) rUrl = g(s, "url");
-                        if (!rUrl.isEmpty() && cloudRepoBox != null) {
-                            cloudRepoBox.setValue(rUrl);
+                        if (!rUrl.isEmpty()) {
                             CursorcraftConfig.INSTANCE.cloudRepo = rUrl;
+                            pushRepoRecent(rUrl);
                         }
                         String ref = g(s, "ref");
-                        if (!ref.isEmpty() && cloudRefBox != null) {
-                            cloudRefBox.setValue(ref);
+                        if (!ref.isEmpty()) {
                             CursorcraftConfig.INSTANCE.cloudRef = ref;
-                        } else if (cloudRefBox != null && !profileBranchDisplay.isEmpty()) {
-                            cloudRefBox.setValue(profileBranchDisplay);
+                        } else if (!profileBranchDisplay.isEmpty()) {
                             CursorcraftConfig.INSTANCE.cloudRef = profileBranchDisplay;
                         }
                         CursorcraftConfig.save();
+                        refreshRepoRefChips();
+                    }
+                }
+            }
+            case "repositories" -> {
+                repositories.clear();
+                if (o.has("data") && o.get("data").isJsonObject()) {
+                    JsonObject d = o.getAsJsonObject("data");
+                    if (d.has("repositories") && d.get("repositories").isJsonArray()) {
+                        for (JsonElement el : d.getAsJsonArray("repositories")) {
+                            if (!el.isJsonObject()) continue;
+                            JsonObject r = el.getAsJsonObject();
+                            repositories.add(
+                                    new RepoItem(
+                                            g(r, "owner"),
+                                            g(r, "name"),
+                                            g(r, "repository")));
+                        }
                     }
                 }
             }
@@ -549,10 +707,13 @@ public final class Cursor3Screen extends Screen {
                 if (nextPageBtn != null) {
                     nextPageBtn.active = agentsNextCursor != null && !agentsNextCursor.isEmpty();
                 }
-                connectionStatus = isCloud() ? "Ready (" + agents.size() + " agents)" : "Ready";
+                connectionStatus = "Ready (" + agents.size() + " agents)";
             }
             case "conversation" -> {
                 transcript.clear();
+                activityLines.clear();
+                streamBuf.setLength(0);
+                thinkingLine = "";
                 if (o.has("data") && o.get("data").isJsonObject()) {
                     JsonObject data = o.getAsJsonObject("data");
                     if (data.has("messages") && data.get("messages").isJsonArray()) {
@@ -566,25 +727,6 @@ public final class Cursor3Screen extends Screen {
                                 } else {
                                     transcript.add("§bCursor §8· §7" + te.replace("\n", " ").trim());
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-            case "artifacts" -> {
-                artifactLines.clear();
-                if (o.has("data") && o.get("data").isJsonObject()) {
-                    JsonObject data = o.getAsJsonObject("data");
-                    if (data.has("artifacts") && data.get("artifacts").isJsonArray()) {
-                        JsonArray ar = data.getAsJsonArray("artifacts");
-                        for (int i = 0; i < Math.min(8, ar.size()); i++) {
-                            JsonElement e = ar.get(i);
-                            if (e.isJsonObject()) {
-                                JsonObject a = e.getAsJsonObject();
-                                artifactLines.add(
-                                        a.has("absolutePath")
-                                                ? a.get("absolutePath").getAsString()
-                                                : "?");
                             }
                         }
                     }
@@ -606,14 +748,23 @@ public final class Cursor3Screen extends Screen {
                 }
                 runStatus = "agent deleted";
             }
+            case "followUpOk" -> {
+                connectionStatus = "Follow-up queued";
+                runStatus = "running";
+            }
             case "error" -> {
+                cancelConnectResponseTimer();
                 String code = o.has("code") ? o.get("code").getAsString() : "";
                 if ("missing_api_key".equals(code)
                         || "invalid_key".equals(code)
                         || "bad_key".equals(code)
+                        || "save_failed".equals(code)
                         || "cursor_api_timeout".equals(code)
-                        || "cursor_api_network_error".equals(code)) {
-                    keyValidationStartedAtMs = 0L;
+                        || "cursor_api_network_error".equals(code)
+                        || "websocket_error".equals(code)
+                        || "websocket_closed".equals(code)
+                        || "client_send_failed".equals(code)) {
+                    keyVerificationPending = false;
                     sidecarKeyConfigured = false;
                     apiKeyStatusLine = "API key: not set";
                     accountLabel = "";
@@ -623,7 +774,15 @@ public final class Cursor3Screen extends Screen {
                     setupMode = true;
                     init();
                 } else {
-                    connectionStatus = o.has("message") ? o.get("message").getAsString() : "error";
+                    if (setupMode) {
+                        keyVerificationPending = false;
+                        sidecarKeyConfigured = false;
+                        accountLabel = "";
+                        connectionStatus = o.has("message") ? o.get("message").getAsString() : "error";
+                        init();
+                    } else {
+                        connectionStatus = o.has("message") ? o.get("message").getAsString() : "error";
+                    }
                 }
             }
             case "meta" -> {
@@ -639,9 +798,19 @@ public final class Cursor3Screen extends Screen {
                 if (o.has("runId")) lastRunId = o.get("runId").getAsString();
             }
             case "tool" -> {
-                String line = o.get("name").getAsString() + " — " + o.get("status").getAsString();
-                toolLines.add(line);
+                String name = g(o, "name");
+                String status = g(o, "status");
+                String args = g(o, "argsSummary");
+                String side = name + " — " + status;
+                toolLines.add(side);
                 if (toolLines.size() > 10) toolLines.removeFirst();
+                String chat = args.isEmpty()
+                        ? "§e\u21B3 §f" + name + " §8· §7" + status
+                        : "§e\u21B3 §f" + name + " §8· §7" + status + " §8— §7" + args;
+                activityLines.add(chat);
+                if (activityLines.size() > ACTIVITY_MAX) {
+                    activityLines.removeFirst();
+                }
                 if (o.has("runId")) lastRunId = o.get("runId").getAsString();
             }
             case "status" -> {
@@ -650,6 +819,10 @@ public final class Cursor3Screen extends Screen {
             }
             case "done" -> {
                 if (o.has("runId")) lastRunId = o.get("runId").getAsString();
+                for (String line : activityLines) {
+                    transcript.add(line);
+                }
+                activityLines.clear();
                 if (!streamBuf.isEmpty()) {
                     transcript.add(wrapAssistant(streamBuf.toString()));
                     transcript.add("");
@@ -662,8 +835,17 @@ public final class Cursor3Screen extends Screen {
                     reviewBadgeCount = Math.min(99, reviewBadgeCount + 1);
                     reviewBannerVisible = true;
                 }
+                notifyLocalPlayer(completionMessage(st));
             }
             default -> { }
+        }
+        refreshSendButton();
+    }
+
+    private static void notifyLocalPlayer(String message) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.sendSystemMessage(Component.literal(message));
         }
     }
 
@@ -697,10 +879,31 @@ public final class Cursor3Screen extends Screen {
         return true;
     }
 
+    private static String completionMessage(String status) {
+        if (status == null || status.isBlank() || isReviewableCompletion(status)) {
+            return "§aCursorcraft: agent finished, ready for review.";
+        }
+        String upper = status.toUpperCase(Locale.ROOT);
+        if (upper.contains("CANCEL") || upper.contains("STOP")) {
+            return "§7Cursorcraft: agent stopped.";
+        }
+        return "§cCursorcraft: agent ended with status " + status + ".";
+    }
+
     private int measureTranscriptContentHeight(int maxWrapPx) {
         int y = 0;
         for (String line : transcript) {
             for (String w : wordWrap(line, maxWrapPx)) {
+                y += font.lineHeight + 1;
+            }
+        }
+        for (String line : activityLines) {
+            for (String w : wordWrap(line, maxWrapPx)) {
+                y += font.lineHeight + 1;
+            }
+        }
+        if (!thinkingLine.isEmpty()) {
+            for (String w : wordWrap("§8~ " + thinkingLine, maxWrapPx)) {
                 y += font.lineHeight + 1;
             }
         }
@@ -709,18 +912,25 @@ public final class Cursor3Screen extends Screen {
                 y += font.lineHeight + 1;
             }
         }
-        if (!thinkingLine.isEmpty()) {
-            y += font.lineHeight + 1;
-        }
         return y;
     }
 
     private record AgentItem(String id, String name, String status, String repository) { }
 
+    private record RepoItem(String owner, String name, String url) {
+        String label() {
+            if (owner == null || owner.isEmpty()) return name == null ? url : name;
+            return owner + "/" + (name == null ? "" : name);
+        }
+    }
+
+    /** Describes one painted row so mouseClicked can map y -> (agentIndex or -1 for headers). */
+    private record LeftRow(int y0, int y1, int agentIndex) { }
+
     private Layout layout() {
         int pad = Math.max(6, this.width / 100);
-        int leftW = Math.max(100, (this.width * 18) / 100);
-        int rightW = Math.max(120, (this.width * 24) / 100);
+        int leftW = Math.max(96, (this.width * 16) / 100);
+        int rightW = Math.max(112, (this.width * 21) / 100);
         int top = Math.max(20, (this.height * 3) / 100);
         int bottomBar = Math.clamp((this.height * 2) / 9, 52, 78);
         int bottomY = this.height - bottomBar;
@@ -753,28 +963,37 @@ public final class Cursor3Screen extends Screen {
     public void tick() {
         super.tick();
         if (setupMode && connectBtn != null) {
-            connectBtn.active = socket.isConnected();
+            connectBtn.active = socket.isConnected() && !keyVerificationPending;
         }
-        if (setupMode
-                && keyValidationStartedAtMs > 0L
-                && (System.currentTimeMillis() - keyValidationStartedAtMs) > KEY_VALIDATION_TIMEOUT_MS) {
-            keyValidationStartedAtMs = 0L;
-            connectionStatus = "Validation timed out. Check sidecar log and network, then retry.";
+        if (connectResponseArmed) {
+            connectResponseTicksLeft--;
+            if (connectResponseTicksLeft <= 0) {
+                onConnectResponseTimeout();
+            }
+        }
+        if (setupMode) {
+            if (socket.isConnected()) {
+                if (!sentInitialPing) {
+                    sentInitialPing = true;
+                    socket.ping();
+                }
+            } else {
+                sentInitialPing = false;
+                if (keyVerificationPending) {
+                    cancelConnectResponseTimer();
+                    keyVerificationPending = false;
+                    sidecarKeyConfigured = false;
+                    apiKeyStatusLine = "API key: sidecar disconnected";
+                    connectionStatus = "Sidecar connection dropped. Reconnect and try Connect again.";
+                }
+            }
         }
         if (!setupMode) {
             if (socket.isConnected() && !sentInitialPing) {
                 sentInitialPing = true;
                 socket.ping();
             }
-            if (apiKeyOpenBtn != null) {
-                Layout L = layout();
-                int mpx = centerHeaderMaxPx(L);
-                int h = measureCenterHeaderTextOnlyHeight(mpx);
-                int by = L.top + 8 + h + 6;
-                int bx = L.pad + L.leftW + 8;
-                apiKeyOpenBtn.setX(bx);
-                apiKeyOpenBtn.setY(by);
-            }
+            refreshSendButton();
         }
     }
 
@@ -782,19 +1001,7 @@ public final class Cursor3Screen extends Screen {
     public void extractRenderState(
             GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         if (setupMode) {
-            graphics.fill(0, 0, width, height, 0xE0101010);
-            int w = Math.min(280, this.width - 40);
-            int cx = this.width / 2 - w / 2;
-            int cy = this.height / 2 - 50;
-            graphics.text(
-                    font, "Connect to Cursor (sidecar)", this.width / 2 - 100, cy - 8, ACCENT, false);
-            int statusY = cy + 64;
-            int maxW = w - 4;
-            int sy = statusY;
-            for (String line : wordWrap(connectionStatus, maxW)) {
-                graphics.text(font, line, cx + 4, sy, TEXT_MUTED, false);
-                sy += lineHeight + 1;
-            }
+            renderSettingsModal(graphics);
             super.extractRenderState(graphics, mouseX, mouseY, delta);
             return;
         }
@@ -827,66 +1034,15 @@ public final class Cursor3Screen extends Screen {
         graphics.fill(xR0, y0, xR1, y0 + 1, PANE_BORDER);
 
         graphics.text(font, "Agents", xL0 + 6, y0 + 6, ACCENT, false);
-        if (isCloud() && !agents.isEmpty()) {
-            int ly = agentListTop;
-            for (int i = 0; i < agents.size(); i++) {
-                AgentItem a = agents.get(i);
-                int rowH = lineHeight * 2 + 2;
-                if (i == selectedAgentIndex) {
-                    graphics.fill(
-                            xL0 + 2, ly - 1, xL1 - 2, ly + rowH, SEL_BG);
-                }
-                String s = shorten(a.name, 14);
-                graphics.text(font, s, xL0 + 4, ly, TEXT_MAIN, false);
-                graphics.text(font, a.status, xL0 + 4, ly + lineHeight, TEXT_MUTED, false);
-                ly += rowH + 1;
-            }
-        } else if (isCloud()) {
-            graphics.text(font, "No agents (↻)", xL0 + 4, agentListTop, TEXT_MUTED, false);
-        } else {
-            graphics.text(font, "· local mode", xL0 + 4, agentListTop, TEXT_MUTED, false);
-        }
+        renderLeftPane(graphics, xL0, xL1);
 
-        trLeft = xL1 + 8;
-        trRight = xR0 - 12;
+        trLeft = xL1 + 6;
+        trRight = xR0 - 8;
         trBottom = y1 - 8;
 
-        int maxHeaderPx = centerHeaderMaxPx(L);
-        int headerTextH = measureCenterHeaderTextOnlyHeight(maxHeaderPx);
-        int headerBtnY = y0 + 8 + headerTextH + 6;
-        int headerBandBottom = headerBtnY + API_KEY_BUTTON_H + 4;
-        graphics.fill(xL1 + 4, y0, xR0 - 4, headerBandBottom, HEADER_BAND_BG);
+        graphics.text(font, "Repo", centerLeftX(L), L.repoRowY - 10, TEXT_MUTED, false);
 
-        int hx = xL1 + 8;
-        int hy = y0 + 8;
-        for (String line : wordWrap("cursorcraft", maxHeaderPx)) {
-            graphics.text(font, line, hx, hy, TEXT_MAIN, false);
-            hy += lineHeight + 1;
-        }
-        for (String line : wordWrap(connectionStatus, maxHeaderPx)) {
-            graphics.text(font, line, hx, hy, TEXT_MUTED, false);
-            hy += lineHeight + 1;
-        }
-        for (String line : wordWrap(getKeyStatusLine(), maxHeaderPx)) {
-            graphics.text(font, line, hx, hy, TEXT_MUTED, false);
-            hy += lineHeight + 1;
-        }
-        for (String line : wordWrap(API_KEY_HINT, maxHeaderPx)) {
-            graphics.text(font, line, hx, hy, TEXT_MUTED, false);
-            hy += lineHeight + 1;
-        }
-        if (!accountLabel.isEmpty()) {
-            for (String line : wordWrap(accountLabel, maxHeaderPx)) {
-                graphics.text(font, line, hx, hy, TEXT_MUTED, false);
-                hy += lineHeight + 1;
-            }
-        }
-
-        if (isCloud() && cloudRepoBox != null && cloudRepoBox.isVisible()) {
-            graphics.text(font, "Repo", centerLeftX(L) - 0, L.repoRowY - 10, TEXT_MUTED, false);
-        }
-
-        trTop = headerBandBottom + 4;
+        trTop = y0 + 4;
         graphics.text(font, "Chat", trLeft + 2, trTop + 2, ACCENT, false);
         int afterChatLabel = trTop + CHAT_LABEL_ROW;
         if (reviewBannerVisible) {
@@ -944,67 +1100,81 @@ public final class Cursor3Screen extends Screen {
                 y += font.lineHeight + 1;
             }
         }
+        for (String line : activityLines) {
+            for (String w : wordWrap(line, wrapW)) {
+                graphics.text(font, w, trLeft + 2, y, TEXT_MAIN, false);
+                y += font.lineHeight + 1;
+            }
+        }
+        if (!thinkingLine.isEmpty()) {
+            for (String w : wordWrap("§8~ " + thinkingLine, wrapW)) {
+                graphics.text(font, w, trLeft + 2, y, TEXT_MUTED, false);
+                y += font.lineHeight + 1;
+            }
+        }
         if (!streamBuf.isEmpty()) {
             for (String w : wordWrap("§b… §7" + streamBuf, wrapW)) {
                 graphics.text(font, w, trLeft + 2, y, TEXT_MAIN, false);
                 y += font.lineHeight + 1;
             }
         }
-        if (!thinkingLine.isEmpty()) {
-            graphics.text(font, "§8~ " + thinkingLine, trLeft + 2, y, TEXT_MUTED, false);
-        }
         graphics.disableScissor();
 
         graphics.text(font, "Status", xR0 + 8, y0 + 6, ACCENT, false);
-        int ry = y0 + 22;
-        graphics.text(font, "Run: §7" + shorten(lastRunId), xR0 + 8, ry, TEXT_MAIN, false);
-        ry += 12;
-        graphics.text(font, "Agent: §7" + shorten(cloudAgentId), xR0 + 8, ry, TEXT_MAIN, false);
-        ry += 12;
-        graphics.text(font, "Flow: §7" + runStatus, xR0 + 8, ry, TEXT_MAIN, false);
-        ry += 12;
-        if (isCloud() && selectedAgent() != null) {
-            AgentItem sa = selectedAgent();
-            graphics.text(font, "Repository:", xR0 + 8, ry, TEXT_MUTED, false);
-            ry += 10;
-            graphics.text(font, shorten(sa.repository, 22), xR0 + 8, ry, TEXT_MAIN, false);
-            ry += 12;
-            String refShow = !profileRefDisplay.isEmpty() ? profileRefDisplay : "—";
-            String brShow = !profileBranchDisplay.isEmpty() ? profileBranchDisplay : "—";
-            graphics.text(
-                    font,
-                    "Ref: §7" + shorten(refShow, 18),
-                    xR0 + 8,
-                    ry,
-                    TEXT_MUTED,
-                    false);
-            ry += 12;
-            graphics.text(
-                    font,
-                    "Branch: §7" + shorten(brShow, 18),
-                    xR0 + 8,
-                    ry,
-                    TEXT_MUTED,
-                    false);
-            ry += 12;
-        }
-        for (String t : toolLines) {
-            graphics.text(font, "· " + shorten(t, 18), xR0 + 8, ry, TEXT_MUTED, false);
-            ry += 10;
-            if (ry > y1 - 12) break;
-        }
-        ry = y0 + 100;
-        graphics.text(font, "Artifacts", xR0 + 8, ry, ACCENT, false);
-        ry += 10;
-        for (String a : artifactLines) {
-            graphics.text(font, shorten(a, 22), xR0 + 8, ry, TEXT_MUTED, false);
-            ry += 9;
-        }
+        rightPaneLeft = xR0;
+        rightPaneRight = xR1;
+        rightPaneTop = y0 + 22;
+        rightPaneBottom = y1 - 4;
+        rightInnerTop = rightPaneTop;
+        renderRightPane(graphics, xR0, y1);
 
         graphics.fill(xL1 + 4, y1, xR0 - 4, height, 0xFF0A0A0A);
         graphics.text(font, "Composer", xL1 + 12, y1 + 6, TEXT_MUTED, false);
 
+        if (repoMenuOpen) {
+            renderRepoMenu(graphics);
+        }
+        if (refMenuOpen) {
+            renderRefMenu(graphics);
+        }
+
         super.extractRenderState(graphics, mouseX, mouseY, delta);
+    }
+
+    private void renderSettingsModal(GuiGraphicsExtractor graphics) {
+        graphics.fill(0, 0, width, height, 0xE0101010);
+        int w = Math.min(280, this.width - 40);
+        int cx = this.width / 2 - w / 2;
+        int cy = this.height / 2 - 70;
+        int maxW = w - 4;
+
+        graphics.text(font, "Settings", this.width / 2 - 20, cy - 18, ACCENT, false);
+
+        int infoTop = cy + 62;
+        int iy = infoTop;
+        for (String line : wordWrap(connectionStatus, maxW)) {
+            graphics.text(font, line, cx + 4, iy, TEXT_MUTED, false);
+            iy += lineHeight + 1;
+        }
+        for (String line : wordWrap(getKeyStatusLine(), maxW)) {
+            graphics.text(font, line, cx + 4, iy, TEXT_MUTED, false);
+            iy += lineHeight + 1;
+        }
+        iy += 2;
+        graphics.text(
+                font,
+                "Saved to ~/.config/cursorcraft/apikey (sidecar).",
+                cx + 4,
+                iy,
+                TEXT_MUTED,
+                false);
+        iy += lineHeight + 1;
+        if (!accountLabel.isEmpty()) {
+            for (String line : wordWrap(accountLabel, maxW)) {
+                graphics.text(font, line, cx + 4, iy, TEXT_MUTED, false);
+                iy += lineHeight + 1;
+            }
+        }
     }
 
     private int centerLeftX(Layout L) {
@@ -1032,6 +1202,28 @@ public final class Cursor3Screen extends Screen {
         if (!setupMode && e.button() == 0 && !released) {
             double mouseX = e.x();
             double mouseY = e.y();
+            if (repoMenuOpen) {
+                if (mouseX >= repoMenuL
+                        && mouseX <= repoMenuR
+                        && mouseY >= repoMenuT
+                        && mouseY <= repoMenuB) {
+                    if (handleRepoMenuClick(mouseX, mouseY)) return true;
+                } else if (repoChip == null
+                        || !pointInsideWidget(mouseX, mouseY, repoChip)) {
+                    closeRepoMenu();
+                }
+            }
+            if (refMenuOpen) {
+                if (mouseX >= refMenuL
+                        && mouseX <= refMenuR
+                        && mouseY >= refMenuT
+                        && mouseY <= refMenuB) {
+                    // Let child widgets (search box, buttons) handle it via super.mouseClicked.
+                } else if (refChip == null
+                        || !pointInsideWidget(mouseX, mouseY, refChip)) {
+                    closeRefMenu();
+                }
+            }
             if (reviewBannerVisible
                     && mouseY >= reviewStripTop
                     && mouseY <= reviewStripBottom
@@ -1047,39 +1239,56 @@ public final class Cursor3Screen extends Screen {
                 }
                 return true;
             }
+            if (mouseX >= rightPaneLeft
+                    && mouseX <= rightPaneRight
+                    && prBtnT >= 0
+                    && mouseY >= prBtnT
+                    && mouseY <= prBtnB) {
+                openExternalLink(agentProfilePrUrl);
+                return true;
+            }
+            if (mouseX >= rightPaneLeft
+                    && mouseX <= rightPaneRight
+                    && cursorBtnT >= 0
+                    && mouseY >= cursorBtnT
+                    && mouseY <= cursorBtnB) {
+                openExternalLink(agentProfileTargetUrl);
+                return true;
+            }
             if (mouseX >= agentColLeft
                     && mouseX <= agentColRight
                     && mouseY >= agentListTop
                     && mouseY <= agentListBottom
                     && isCloud()) {
                 int y = (int) mouseY;
-                int ly = agentListTop;
-                for (int i = 0; i < agents.size(); i++) {
-                    int rowH = lineHeight * 2 + 2;
-                    if (y >= ly && y < ly + rowH) {
-                        selectedAgentIndex = i;
+                for (LeftRow row : leftRows) {
+                    if (y >= row.y0 && y < row.y1) {
+                        selectedAgentIndex = row.agentIndex;
                         var a = selectedAgent();
                         if (a != null) {
                             profileRefDisplay = "";
                             profileBranchDisplay = "";
+                            agentProfileName = a.name;
+                            agentProfileStatus = a.status;
+                            agentProfileSummary = "";
+                            agentProfileCreatedAt = "";
+                            agentProfileTargetUrl = "";
+                            agentProfilePrUrl = "";
+                            rightScroll = 0;
                             cloudAgentId = a.id;
                             // Default composer target repo to this row; getAgent overwrites with profile when it arrives.
-                            if (cloudRepoBox != null && !a.repository.isEmpty()) {
-                                cloudRepoBox.setValue(a.repository);
+                            if (!a.repository.isEmpty()) {
                                 CursorcraftConfig.INSTANCE.cloudRepo = a.repository;
+                                pushRepoRecent(a.repository);
                             }
-                            if (cloudRefBox != null) {
-                                cloudRefBox.setValue("main");
-                                CursorcraftConfig.INSTANCE.cloudRef = "main";
-                            }
+                            CursorcraftConfig.INSTANCE.cloudRef = "main";
                             CursorcraftConfig.save();
+                            refreshRepoRefChips();
                             socket.sendGetConversation(a.id);
-                            socket.sendGetArtifacts(a.id);
                             socket.sendGetAgent(a.id);
                         }
                         return true;
                     }
-                    ly += rowH + 1;
                 }
             }
         }
@@ -1089,6 +1298,28 @@ public final class Cursor3Screen extends Screen {
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double deltaY) {
         if (setupMode) return false;
+        if (repoMenuOpen
+                && mouseX >= repoMenuL
+                && mouseX <= repoMenuR
+                && mouseY >= repoMenuT
+                && mouseY <= repoMenuB) {
+            repoMenuScroll = clamp(repoMenuScroll - (int) (deltaY * 14), 0, repoMenuMaxScroll);
+            return true;
+        }
+        if (mouseX >= agentColLeft
+                && mouseX <= agentColRight
+                && mouseY >= agentListTop
+                && mouseY <= agentListBottom) {
+            leftScroll = clamp(leftScroll - (int) (deltaY * 14), 0, leftMaxScroll);
+            return true;
+        }
+        if (mouseX >= rightPaneLeft
+                && mouseX <= rightPaneRight
+                && mouseY >= rightPaneTop
+                && mouseY <= rightPaneBottom) {
+            rightScroll = clamp(rightScroll - (int) (deltaY * 14), 0, rightMaxScroll);
+            return true;
+        }
         if (mouseX >= trLeft
                 && mouseX <= trRight
                 && mouseY >= transcriptInnerTop
@@ -1098,6 +1329,243 @@ public final class Cursor3Screen extends Screen {
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, deltaX, deltaY);
+    }
+
+    private void renderLeftPane(GuiGraphicsExtractor graphics, int xL0, int xL1) {
+        leftRows.clear();
+
+        int innerH = Math.max(0, agentListBottom - agentListTop);
+        int rowH = lineHeight * 2 + 2;
+        int headerH = lineHeight + 4;
+
+        List<String> groupLabels = new ArrayList<>();
+        List<List<Integer>> groupIndices = new ArrayList<>();
+        java.util.Map<String, Integer> byUrl = new java.util.HashMap<>();
+        if (!repositories.isEmpty()) {
+            List<RepoItem> orderedRepos = orderedRepositories();
+            for (int i = 0; i < orderedRepos.size(); i++) {
+                RepoItem repo = orderedRepos.get(i);
+                groupLabels.add(repo.label());
+                groupIndices.add(new ArrayList<>());
+                if (!repo.url.isEmpty()) {
+                    byUrl.put(repo.url, i);
+                }
+            }
+            List<Integer> orphans = new ArrayList<>();
+            for (int i = 0; i < agents.size(); i++) {
+                Integer gi = byUrl.get(agents.get(i).repository);
+                if (gi != null) groupIndices.get(gi).add(i);
+                else orphans.add(i);
+            }
+            if (!orphans.isEmpty()) {
+                groupLabels.add("Other");
+                groupIndices.add(orphans);
+            }
+        } else if (!agents.isEmpty()) {
+            // No repositories list yet (rate-limited / not loaded): flat fallback.
+            List<Integer> all = new ArrayList<>();
+            for (int i = 0; i < agents.size(); i++) all.add(i);
+            groupLabels.add("Agents");
+            groupIndices.add(all);
+        }
+
+        int contentH = 0;
+        for (int g = 0; g < groupLabels.size(); g++) {
+            contentH += headerH;
+            contentH += groupIndices.get(g).size() * (rowH + 1);
+            contentH += 4;
+        }
+        leftMaxScroll = Math.max(0, contentH - innerH);
+        leftScroll = clamp(leftScroll, 0, leftMaxScroll);
+
+        if (groupLabels.isEmpty()) {
+            graphics.text(font, "No agents (↻)", xL0 + 4, agentListTop, TEXT_MUTED, false);
+            return;
+        }
+
+        boolean showScrollbar = leftMaxScroll > 0;
+        int listRight = showScrollbar ? xL1 - 6 : xL1;
+
+        graphics.enableScissor(xL0, agentListTop, xL1, agentListBottom);
+        int ly = agentListTop - leftScroll;
+        for (int g = 0; g < groupLabels.size(); g++) {
+            String label = groupLabels.get(g);
+            graphics.text(font, shorten(label, 18), xL0 + 4, ly + 2, ACCENT, false);
+            ly += headerH;
+            for (int idx : groupIndices.get(g)) {
+                AgentItem a = agents.get(idx);
+                if (idx == selectedAgentIndex) {
+                    graphics.fill(xL0 + 2, ly - 1, listRight - 2, ly + rowH, SEL_BG);
+                }
+                graphics.text(font, shorten(a.name, 12), xL0 + 10, ly, TEXT_MAIN, false);
+                graphics.text(font, a.status, xL0 + 10, ly + lineHeight, TEXT_MUTED, false);
+                leftRows.add(new LeftRow(ly - 1, ly + rowH, idx));
+                ly += rowH + 1;
+            }
+            ly += 4;
+        }
+        graphics.disableScissor();
+
+        if (showScrollbar) {
+            int trackL = xL1 - 4;
+            int trackR = xL1 - 2;
+            int trackT = agentListTop;
+            int trackB = agentListBottom;
+            int trackH = Math.max(1, trackB - trackT);
+            graphics.fill(trackL, trackT, trackR, trackB, PANE_BORDER);
+            int thumbH = Math.max(12, (int) ((long) innerH * innerH / Math.max(1, contentH)));
+            thumbH = Math.min(thumbH, trackH);
+            int thumbY = trackT
+                    + (int) ((long) leftScroll * (trackH - thumbH)
+                            / Math.max(1, leftMaxScroll));
+            graphics.fill(trackL, thumbY, trackR, thumbY + thumbH, ACCENT);
+        }
+    }
+
+    private void renderRightPane(GuiGraphicsExtractor graphics, int xR0, int y1) {
+        int lh = lineHeight + 1;
+        int btnH = 16;
+        int btnGap = 4;
+        int pxL = rightPaneLeft + 6;
+        int pxR = rightPaneRight - 6;
+
+        // Action strip: Review on GitHub / Open in Cursor (above scroll region, pinned)
+        int actionsTop = rightInnerTop;
+        int actionsBottom = actionsTop;
+        boolean hasPr = !agentProfilePrUrl.isEmpty();
+        boolean hasTarget = !agentProfileTargetUrl.isEmpty();
+        if (hasPr || hasTarget) {
+            int y = actionsTop;
+            if (hasPr) {
+                prBtnL = pxL;
+                prBtnR = pxR;
+                prBtnT = y;
+                prBtnB = y + btnH;
+                graphics.fill(prBtnL, prBtnT, prBtnR, prBtnB, 0xFF1F3A24);
+                graphics.fill(prBtnL, prBtnT, prBtnR, prBtnT + 1, 0xFF4CAF50);
+                graphics.text(font, "Review on GitHub ↗", prBtnL + 6, prBtnT + 4, 0xFFB6F0C2, false);
+                y += btnH + btnGap;
+            } else {
+                prBtnT = prBtnB = -1;
+            }
+            if (hasTarget) {
+                cursorBtnL = pxL;
+                cursorBtnR = pxR;
+                cursorBtnT = y;
+                cursorBtnB = y + btnH;
+                graphics.fill(cursorBtnL, cursorBtnT, cursorBtnR, cursorBtnB, 0xFF1E2A45);
+                graphics.fill(cursorBtnL, cursorBtnT, cursorBtnR, cursorBtnT + 1, ACCENT);
+                graphics.text(font, "Open in Cursor ↗", cursorBtnL + 6, cursorBtnT + 4, 0xFFC6D6FF, false);
+                y += btnH + btnGap;
+            } else {
+                cursorBtnT = cursorBtnB = -1;
+            }
+            actionsBottom = y;
+        } else {
+            prBtnT = prBtnB = -1;
+            cursorBtnT = cursorBtnB = -1;
+        }
+
+        // Build the scrollable status lines
+        List<String> lines = new ArrayList<>();
+        lines.add("Run: §7" + shorten(lastRunId));
+        lines.add("Agent: §7" + shorten(cloudAgentId));
+        lines.add("Flow: §7" + runStatus);
+        if (isCloud() && selectedAgent() != null) {
+            AgentItem sa = selectedAgent();
+            lines.add("");
+            String name = !agentProfileName.isEmpty() ? agentProfileName : sa.name;
+            lines.add("§fName:");
+            int wrapChars = Math.max(12, (pxR - pxL - 8) / 6);
+            for (String w : wrapByChars(name, wrapChars)) {
+                lines.add("§7" + w);
+            }
+            String status = !agentProfileStatus.isEmpty() ? agentProfileStatus : sa.status;
+            lines.add("§8Status: " + colorForStatus(status) + status);
+            if (!agentProfileCreatedAt.isEmpty()) {
+                lines.add("§8Created: §7" + shorten(agentProfileCreatedAt, 20));
+            }
+            lines.add("");
+            lines.add("§8Repository:");
+            lines.add("§7" + shorten(sa.repository, 28));
+            String refShow = !profileRefDisplay.isEmpty() ? profileRefDisplay : "—";
+            String brShow = !profileBranchDisplay.isEmpty() ? profileBranchDisplay : "—";
+            lines.add("§8Ref: §7" + shorten(refShow, 24));
+            lines.add("§8Branch: §7" + shorten(brShow, 24));
+            if (!agentProfileSummary.isEmpty()) {
+                lines.add("");
+                lines.add("§fSummary:");
+                for (String w : wrapByChars(agentProfileSummary, wrapChars)) {
+                    lines.add("§7" + w);
+                }
+            }
+        }
+        if (!toolLines.isEmpty()) {
+            lines.add("");
+            lines.add("§8Tools");
+            for (String t : toolLines) {
+                lines.add("§8· " + shorten(t, 26));
+            }
+        }
+
+        int contentTop = actionsBottom == actionsTop ? rightInnerTop : actionsBottom + 4;
+        int innerH = Math.max(0, rightPaneBottom - contentTop);
+        int contentH = lines.size() * lh;
+        rightMaxScroll = Math.max(0, contentH - innerH);
+        rightScroll = clamp(rightScroll, 0, rightMaxScroll);
+
+        graphics.enableScissor(rightPaneLeft, contentTop, rightPaneRight, rightPaneBottom);
+        int y = contentTop - rightScroll;
+        for (String ln : lines) {
+            graphics.text(font, ln, xR0 + 8, y, TEXT_MAIN, false);
+            y += lh;
+        }
+        graphics.disableScissor();
+    }
+
+    /** Per Minecraft's own chat formatting: color a few common Cursor agent statuses. */
+    private static String colorForStatus(String status) {
+        if (status == null) return "§7";
+        String u = status.toUpperCase(Locale.ROOT);
+        if (u.contains("FINISH") || u.contains("DONE") || u.contains("COMPLETE")) return "§a";
+        if (u.contains("RUN") || u.contains("CREAT")) return "§e";
+        if (u.contains("FAIL") || u.contains("ERROR") || u.contains("EXPIRE")) return "§c";
+        if (u.contains("CANCEL") || u.contains("STOP")) return "§8";
+        return "§7";
+    }
+
+    private List<String> wrapByChars(String s, int maxChars) {
+        List<String> out = new ArrayList<>();
+        if (s == null || s.isEmpty()) return out;
+        String text = s.replace("\n", " ").trim();
+        int i = 0;
+        while (i < text.length()) {
+            int end = Math.min(text.length(), i + maxChars);
+            if (end < text.length()) {
+                int sp = text.lastIndexOf(' ', end);
+                if (sp > i + maxChars / 2) end = sp;
+            }
+            out.add(text.substring(i, end).trim());
+            i = end;
+            while (i < text.length() && text.charAt(i) == ' ') i++;
+        }
+        return out;
+    }
+
+    /** Opens a URL in the user's default browser after a Mojang-style confirmation screen. */
+    private void openExternalLink(String url) {
+        if (url == null || url.isEmpty()) return;
+        try {
+            URI uri = new URI(url);
+            ConfirmLinkScreen.confirmLinkNow(this, uri);
+        } catch (URISyntaxException ignored) {
+            // Silently ignore malformed URLs from the API.
+        }
+    }
+
+    private static int clamp(int v, int lo, int hi) {
+        if (hi < lo) return lo;
+        return Math.max(lo, Math.min(hi, v));
     }
 
     @Override
@@ -1126,39 +1594,122 @@ public final class Cursor3Screen extends Screen {
             out.add("");
             return out;
         }
-        int maxChars = Math.max(8, maxPx / 6);
-        int i = 0;
-        while (i < line.length()) {
-            int end = Math.min(line.length(), i + maxChars);
-            out.add(line.substring(i, end));
-            i = end;
+        int wrapWidth = Math.max(8, maxPx);
+        String[] paragraphs = line.split("\n", -1);
+        for (String paragraph : paragraphs) {
+            if (paragraph.isEmpty()) {
+                out.add("");
+                continue;
+            }
+            String remaining = paragraph;
+            while (!remaining.isEmpty()) {
+                if (font.width(remaining) <= wrapWidth) {
+                    out.add(remaining);
+                    break;
+                }
+
+                int breakAt = findWrapBreak(remaining, wrapWidth);
+                String chunk = remaining.substring(0, breakAt);
+                String visibleChunk = stripTrailingWhitespace(chunk);
+                if (visibleChunk.isEmpty()) {
+                    visibleChunk = chunk;
+                }
+                out.add(visibleChunk);
+
+                String activeFormatting = extractActiveFormatting(chunk);
+                String next = stripLeadingWhitespacePreserveFormatting(remaining.substring(breakAt));
+                remaining = next.isEmpty() ? "" : activeFormatting + next;
+            }
         }
         return out;
     }
 
-    private int centerHeaderMaxPx(Layout L) {
-        int xL1 = L.pad + L.leftW;
-        int xR0 = this.width - L.pad - L.rightW;
-        return Math.max(48, (xR0 - 8) - (xL1 + 8));
-    }
+    private int findWrapBreak(String line, int maxPx) {
+        StringBuilder candidate = new StringBuilder();
+        int lastWhitespaceBreak = -1;
+        int i = 0;
+        while (i < line.length()) {
+            char ch = line.charAt(i);
+            if (ch == '§' && i + 1 < line.length()) {
+                candidate.append(ch).append(line.charAt(i + 1));
+                i += 2;
+                continue;
+            }
 
-    private int lineBlockHeight(String s, int maxPx) {
-        return wordWrap(s, maxPx).size() * (lineHeight + 1);
-    }
-
-    private int measureCenterHeaderTextOnlyHeight(int maxPx) {
-        int h = 0;
-        h += lineBlockHeight("cursorcraft", maxPx);
-        h += lineBlockHeight(connectionStatus, maxPx);
-        h += lineBlockHeight(getKeyStatusLine(), maxPx);
-        h += lineBlockHeight(API_KEY_HINT, maxPx);
-        if (!accountLabel.isEmpty()) {
-            h += lineBlockHeight(accountLabel, maxPx);
+            candidate.append(ch);
+            i++;
+            if (Character.isWhitespace(ch)) {
+                lastWhitespaceBreak = candidate.length();
+            }
+            if (font.width(candidate.toString()) > maxPx) {
+                if (lastWhitespaceBreak > 0) {
+                    return lastWhitespaceBreak;
+                }
+                return candidate.length();
+            }
         }
-        return h;
+        return Math.max(1, candidate.length());
+    }
+
+    private static String stripLeadingWhitespacePreserveFormatting(String line) {
+        if (line == null || line.isEmpty()) return "";
+        StringBuilder formatting = new StringBuilder();
+        int i = 0;
+        while (i < line.length()) {
+            char ch = line.charAt(i);
+            if (ch == '§' && i + 1 < line.length()) {
+                formatting.append(ch).append(line.charAt(i + 1));
+                i += 2;
+                continue;
+            }
+            if (!Character.isWhitespace(ch)) {
+                break;
+            }
+            i++;
+        }
+        return formatting + line.substring(i);
+    }
+
+    private static String stripTrailingWhitespace(String line) {
+        int end = line.length();
+        while (end > 0 && Character.isWhitespace(line.charAt(end - 1))) {
+            end--;
+        }
+        return line.substring(0, end);
+    }
+
+    private static String extractActiveFormatting(String line) {
+        StringBuilder active = new StringBuilder();
+        for (int i = 0; i + 1 < line.length(); i++) {
+            if (line.charAt(i) != '§') {
+                continue;
+            }
+            char code = Character.toLowerCase(line.charAt(i + 1));
+            if (isColorCode(code)) {
+                active.setLength(0);
+                active.append('§').append(code);
+            } else if (code == 'r') {
+                active.setLength(0);
+            } else if (isFormatCode(code) && active.indexOf("§" + String.valueOf(code)) < 0) {
+                active.append('§').append(code);
+            }
+            i++;
+        }
+        return active.toString();
+    }
+
+    private static boolean isColorCode(char code) {
+        return (code >= '0' && code <= '9') || (code >= 'a' && code <= 'f');
+    }
+
+    private static boolean isFormatCode(char code) {
+        return code >= 'k' && code <= 'o';
     }
 
     private String getKeyStatusLine() {
+        if (keyVerificationPending) {
+            return "API key: waiting for sidecar response…";
+        }
         if (!socket.isConnected()) {
             return "API key: sidecar not connected (is it running?)";
         }
@@ -1169,5 +1720,418 @@ public final class Cursor3Screen extends Screen {
             return sidecarKeyConfigured ? "API key: OK (sidecar)" : "API key: not set";
         }
         return apiKeyStatusLine;
+    }
+
+    // ---------------------------------------------------------------
+    // New agent
+    // ---------------------------------------------------------------
+
+    /** Pure UI reset — first send with no targetAgentId already creates a brand-new cloud agent. */
+    private void startNewAgent() {
+        selectedAgentIndex = -1;
+        cloudAgentId = "";
+        lastRunId = "";
+        transcript.clear();
+        streamBuf.setLength(0);
+        thinkingLine = "";
+        activityLines.clear();
+        runStatus = "—";
+        toolLines.clear();
+        agentProfileName = "";
+        agentProfileStatus = "";
+        agentProfileSummary = "";
+        agentProfileCreatedAt = "";
+        agentProfileTargetUrl = "";
+        agentProfilePrUrl = "";
+        profileRefDisplay = "";
+        profileBranchDisplay = "";
+        clearReviewBanner();
+        transcriptScroll = 0;
+        rightScroll = 0;
+        if (promptBox != null) {
+            setInitialFocus(promptBox);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Repo + ref chips
+    // ---------------------------------------------------------------
+
+    private String repoChipLabel() {
+        String url = CursorcraftConfig.INSTANCE.cloudRepo;
+        if (url == null || url.isBlank()) return "Select repo \u25BE";
+        RepoItem match = repoByUrl(url);
+        String label = match != null ? match.label() : displayRepoUrl(url);
+        return shorten(label, 22) + " \u25BE";
+    }
+
+    private String refChipLabel() {
+        String r = CursorcraftConfig.INSTANCE.cloudRef;
+        if (r == null || r.isBlank()) r = "main";
+        return shorten(r, 12) + " \u25BE";
+    }
+
+    /** Refresh the chip labels after config changes. */
+    private void refreshRepoRefChips() {
+        if (repoChip != null) repoChip.setMessage(Component.literal(repoChipLabel()));
+        if (refChip != null) refChip.setMessage(Component.literal(refChipLabel()));
+    }
+
+    private void loadRepoRecent() {
+        repoRecent.clear();
+        if (CursorcraftConfig.INSTANCE.recentRepos == null) {
+            CursorcraftConfig.INSTANCE.recentRepos = new ArrayList<>();
+            return;
+        }
+        for (String url : CursorcraftConfig.INSTANCE.recentRepos) {
+            if (url == null || url.isBlank()) continue;
+            repoRecent.remove(url);
+            repoRecent.addLast(url);
+        }
+    }
+
+    private void syncRepoRecentToConfig() {
+        CursorcraftConfig.INSTANCE.recentRepos = new ArrayList<>();
+        for (String url : repoRecent) {
+            if (url == null || url.isBlank()) continue;
+            CursorcraftConfig.INSTANCE.recentRepos.add(url);
+        }
+    }
+
+    private java.util.Map<String, Integer> repoRankMap() {
+        java.util.Map<String, Integer> out = new java.util.HashMap<>();
+        int rank = 0;
+        for (String url : repoRecent) {
+            if (url == null || url.isBlank() || out.containsKey(url)) continue;
+            out.put(url, rank++);
+        }
+        return out;
+    }
+
+    private List<RepoItem> orderedRepositories() {
+        List<RepoItem> out = new ArrayList<>(repositories);
+        java.util.Map<String, Integer> rank = repoRankMap();
+        out.sort((a, b) -> {
+            int ar = rank.getOrDefault(a.url, Integer.MAX_VALUE);
+            int br = rank.getOrDefault(b.url, Integer.MAX_VALUE);
+            if (ar != br) return Integer.compare(ar, br);
+            return a.label().compareToIgnoreCase(b.label());
+        });
+        return out;
+    }
+
+    private RepoItem repoByUrl(String url) {
+        if (url == null || url.isEmpty()) return null;
+        for (RepoItem r : repositories) {
+            if (url.equals(r.url)) return r;
+        }
+        return null;
+    }
+
+    private static String displayRepoUrl(String url) {
+        if (url == null) return "";
+        String u = url;
+        int idx = u.indexOf("github.com/");
+        if (idx >= 0) u = u.substring(idx + "github.com/".length());
+        if (u.endsWith(".git")) u = u.substring(0, u.length() - 4);
+        return u;
+    }
+
+    private void pushRepoRecent(String url) {
+        if (url == null || url.isBlank()) return;
+        repoRecent.remove(url);
+        repoRecent.addFirst(url);
+        syncRepoRecentToConfig();
+    }
+
+    // ---------------------------------------------------------------
+    // Repo menu (searchable popup)
+    // ---------------------------------------------------------------
+
+    private void toggleRepoMenu() {
+        if (repoMenuOpen) {
+            closeRepoMenu();
+        } else {
+            openRepoMenu();
+        }
+    }
+
+    private void openRepoMenu() {
+        if (refMenuOpen) closeRefMenu();
+        repoMenuOpen = true;
+        repoQuery = "";
+        repoMenuScroll = 0;
+
+        Layout L = layout();
+        int w = 260;
+        int menuH = Math.min(240, L.bottomY - L.top - 20);
+        repoMenuL = L.centerLeft + 4;
+        repoMenuR = Math.min(this.width - 6, repoMenuL + w);
+        repoMenuB = L.repoRowY - 4;
+        repoMenuT = Math.max(L.top + 4, repoMenuB - menuH);
+
+        repoSearchBox = new EditBox(
+                font, repoMenuL + 6, repoMenuT + 6, (repoMenuR - repoMenuL) - 12, 16,
+                Component.literal("Search repositories"));
+        repoSearchBox.setHint(Component.literal("Search repositories..."));
+        repoSearchBox.setMaxLength(200);
+        repoSearchBox.setResponder(s -> {
+            repoQuery = s == null ? "" : s;
+            repoMenuScroll = 0;
+        });
+        addRenderableWidget(repoSearchBox);
+        setInitialFocus(repoSearchBox);
+    }
+
+    private void closeRepoMenu() {
+        repoMenuOpen = false;
+        repoQuery = "";
+        if (repoSearchBox != null) {
+            removeWidget(repoSearchBox);
+            repoSearchBox = null;
+        }
+    }
+
+    private List<RepoItem> filteredRepos(String query) {
+        List<RepoItem> out = new ArrayList<>();
+        String q = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        for (RepoItem r : orderedRepositories()) {
+            if (q.isEmpty()
+                    || r.label().toLowerCase(Locale.ROOT).contains(q)
+                    || (r.owner != null && r.owner.toLowerCase(Locale.ROOT).contains(q))
+                    || (r.name != null && r.name.toLowerCase(Locale.ROOT).contains(q))) {
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    private void renderRepoMenu(GuiGraphicsExtractor graphics) {
+        graphics.fill(repoMenuL, repoMenuT, repoMenuR, repoMenuB, 0xFF181A1F);
+        graphics.fill(repoMenuL, repoMenuT, repoMenuR, repoMenuT + 1, PANE_BORDER);
+        graphics.fill(repoMenuL, repoMenuB - 1, repoMenuR, repoMenuB, PANE_BORDER);
+        graphics.fill(repoMenuL, repoMenuT, repoMenuL + 1, repoMenuB, PANE_BORDER);
+        graphics.fill(repoMenuR - 1, repoMenuT, repoMenuR, repoMenuB, PANE_BORDER);
+
+        int searchBottom = repoMenuT + 6 + 16 + 4;
+
+        // Footer height (2 action rows, 16px each + padding).
+        int footerH = 16 * 2 + 8;
+        int listTop = searchBottom + 2;
+        int listBottom = repoMenuB - footerH - 4;
+        int listH = Math.max(0, listBottom - listTop);
+
+        repoMenuRows.clear();
+
+        // Build content list.
+        List<Object> items = new ArrayList<>();
+        String q = repoQuery == null ? "" : repoQuery.trim();
+        List<RepoItem> recent = new ArrayList<>();
+        java.util.Set<String> recentUrls = new java.util.HashSet<>();
+        int recentCount = 0;
+        for (String url : repoRecent) {
+            if (recentCount >= REPO_MENU_RECENT_MAX) break;
+            RepoItem r = repoByUrl(url);
+            if (r != null) {
+                if (q.isEmpty()
+                        || r.label().toLowerCase(Locale.ROOT).contains(q.toLowerCase(Locale.ROOT))) {
+                    recent.add(r);
+                    recentUrls.add(r.url);
+                    recentCount++;
+                }
+            } else if (!url.isEmpty()) {
+                String label = displayRepoUrl(url);
+                if (q.isEmpty() || label.toLowerCase(Locale.ROOT).contains(q.toLowerCase(Locale.ROOT))) {
+                    recent.add(new RepoItem("", label, url));
+                    recentUrls.add(url);
+                    recentCount++;
+                }
+            }
+        }
+        if (!recent.isEmpty()) {
+            items.add("Recent");
+            items.addAll(recent);
+        }
+        List<RepoItem> all = new ArrayList<>();
+        for (RepoItem repo : filteredRepos(q)) {
+            if (repo.url == null || recentUrls.contains(repo.url)) continue;
+            all.add(repo);
+        }
+        if (!all.isEmpty()) {
+            items.add("All Repositories");
+            items.addAll(all);
+        }
+        if (items.isEmpty()) {
+            items.add(q.isEmpty() ? "No repositories" : "No matches");
+        }
+
+        int rowH = 18;
+        int headerRowH = lineHeight + 4;
+        int contentH = 0;
+        for (Object it : items) {
+            contentH += (it instanceof String) ? headerRowH : rowH;
+        }
+        repoMenuMaxScroll = Math.max(0, contentH - listH);
+        repoMenuScroll = clamp(repoMenuScroll, 0, repoMenuMaxScroll);
+
+        graphics.enableScissor(repoMenuL + 1, listTop, repoMenuR - 1, listBottom);
+        int ly = listTop - repoMenuScroll;
+        String selectedUrl = CursorcraftConfig.INSTANCE.cloudRepo;
+        for (Object it : items) {
+            if (it instanceof String s) {
+                if ("No repositories".equals(s) || "No matches".equals(s)) {
+                    graphics.text(font, s, repoMenuL + 8, ly + 2, TEXT_MUTED, false);
+                } else {
+                    graphics.text(font, s, repoMenuL + 8, ly + 2, TEXT_MUTED, false);
+                }
+                ly += headerRowH;
+            } else if (it instanceof RepoItem r) {
+                boolean selected = r.url != null && r.url.equals(selectedUrl);
+                if (selected) {
+                    graphics.fill(repoMenuL + 2, ly, repoMenuR - 2, ly + rowH, SEL_BG);
+                }
+                graphics.text(font, shorten(r.name == null ? "" : r.name, 28),
+                        repoMenuL + 8, ly + 2, TEXT_MAIN, false);
+                if (r.owner != null && !r.owner.isEmpty()) {
+                    graphics.text(font, shorten(r.owner, 28),
+                            repoMenuL + 8, ly + 2 + (lineHeight - 2), TEXT_MUTED, false);
+                }
+                if (selected) {
+                    graphics.text(font, "\u2713", repoMenuR - 16, ly + 4, ACCENT, false);
+                }
+                repoMenuRows.add(new RepoMenuRow(ly, ly + rowH, r.url));
+                ly += rowH;
+            }
+        }
+        graphics.disableScissor();
+
+        // Footer
+        int fy = repoMenuB - footerH - 2;
+        graphics.fill(repoMenuL + 1, fy, repoMenuR - 1, fy + 1, PANE_BORDER);
+        repoMenuRefreshT = fy + 2;
+        repoMenuRefreshB = repoMenuRefreshT + 16;
+        graphics.text(font, "\u21BB  Refresh repositories",
+                repoMenuL + 8, repoMenuRefreshT + 4, TEXT_MAIN, false);
+        repoMenuAddT = repoMenuRefreshB + 2;
+        repoMenuAddB = repoMenuAddT + 16;
+        graphics.text(font, "\u2197  Add repositories",
+                repoMenuL + 8, repoMenuAddT + 4, TEXT_MAIN, false);
+    }
+
+    private boolean handleRepoMenuClick(double mouseX, double mouseY) {
+        if (mouseY >= repoMenuRefreshT && mouseY <= repoMenuRefreshB) {
+            lastRepoRequestMs = 0L;
+            requestRepositoriesIfAllowed();
+            return true;
+        }
+        if (mouseY >= repoMenuAddT && mouseY <= repoMenuAddB) {
+            openExternalLink(ADD_REPOS_URL);
+            return true;
+        }
+        for (RepoMenuRow row : repoMenuRows) {
+            if (mouseY >= row.y0 && mouseY < row.y1) {
+                if (row.url != null && !row.url.isEmpty()) {
+                    CursorcraftConfig.INSTANCE.cloudRepo = row.url;
+                    pushRepoRecent(row.url);
+                    CursorcraftConfig.save();
+                    refreshRepoRefChips();
+                    closeRepoMenu();
+                }
+                return true;
+            }
+        }
+        return true; // absorb click inside the menu regardless
+    }
+
+    private record RepoMenuRow(int y0, int y1, String url) { }
+
+    // ---------------------------------------------------------------
+    // Ref menu (compact edit popup)
+    // ---------------------------------------------------------------
+
+    private void toggleRefMenu() {
+        if (refMenuOpen) {
+            closeRefMenu();
+        } else {
+            openRefMenu();
+        }
+    }
+
+    private void openRefMenu() {
+        if (repoMenuOpen) closeRepoMenu();
+        refMenuOpen = true;
+
+        int w = 170;
+        int h = 62;
+        if (refChip == null) return;
+        refMenuL = refChip.getX();
+        refMenuR = Math.min(this.width - 6, refMenuL + w);
+        refMenuB = refChip.getY() - 4;
+        refMenuT = Math.max(4, refMenuB - h);
+
+        String cur = CursorcraftConfig.INSTANCE.cloudRef;
+        if (cur == null || cur.isEmpty()) cur = "main";
+
+        refEditBox = new EditBox(
+                font, refMenuL + 6, refMenuT + 6, (refMenuR - refMenuL) - 12, 16,
+                Component.literal("ref"));
+        refEditBox.setMaxLength(200);
+        refEditBox.setValue(cur);
+
+        refMainBtn = Button.builder(Component.literal("main"), b -> {
+                    if (refEditBox != null) refEditBox.setValue("main");
+                })
+                .bounds(refMenuL + 6, refMenuT + 28, 40, 16)
+                .build();
+
+        refOkBtn = Button.builder(Component.literal("OK"), b -> commitRefMenu())
+                .bounds(refMenuR - 40, refMenuT + 28, 34, 16)
+                .build();
+
+        addRenderableWidget(refEditBox);
+        addRenderableWidget(refMainBtn);
+        addRenderableWidget(refOkBtn);
+        setInitialFocus(refEditBox);
+    }
+
+    private void commitRefMenu() {
+        String v = refEditBox != null ? refEditBox.getValue().trim() : "";
+        if (v.isEmpty()) v = "main";
+        CursorcraftConfig.INSTANCE.cloudRef = v;
+        CursorcraftConfig.save();
+        refreshRepoRefChips();
+        closeRefMenu();
+    }
+
+    private void closeRefMenu() {
+        refMenuOpen = false;
+        if (refEditBox != null) {
+            removeWidget(refEditBox);
+            refEditBox = null;
+        }
+        if (refMainBtn != null) {
+            removeWidget(refMainBtn);
+            refMainBtn = null;
+        }
+        if (refOkBtn != null) {
+            removeWidget(refOkBtn);
+            refOkBtn = null;
+        }
+    }
+
+    private void renderRefMenu(GuiGraphicsExtractor graphics) {
+        graphics.fill(refMenuL, refMenuT, refMenuR, refMenuB, 0xFF181A1F);
+        graphics.fill(refMenuL, refMenuT, refMenuR, refMenuT + 1, PANE_BORDER);
+        graphics.fill(refMenuL, refMenuB - 1, refMenuR, refMenuB, PANE_BORDER);
+        graphics.fill(refMenuL, refMenuT, refMenuL + 1, refMenuB, PANE_BORDER);
+        graphics.fill(refMenuR - 1, refMenuT, refMenuR, refMenuB, PANE_BORDER);
+    }
+
+    private static boolean pointInsideWidget(
+            double mouseX, double mouseY, net.minecraft.client.gui.components.AbstractWidget w) {
+        return mouseX >= w.getX()
+                && mouseX <= w.getX() + w.getWidth()
+                && mouseY >= w.getY()
+                && mouseY <= w.getY() + w.getHeight();
     }
 }

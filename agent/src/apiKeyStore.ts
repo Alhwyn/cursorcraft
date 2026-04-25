@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
+import { mkdir, readFile, writeFile, chmod, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -31,6 +31,15 @@ export async function loadKeyFromFile(): Promise<string | undefined> {
   if (!existsSync(KEY_FILE)) return undefined;
   const raw = (await readFile(KEY_FILE, "utf8")).trim();
   return raw.length > 0 ? raw : undefined;
+}
+
+export async function deleteKeyFile(): Promise<void> {
+  if (!existsSync(KEY_FILE)) return;
+  try {
+    await unlink(KEY_FILE);
+  } catch {
+    // ignore — best-effort cleanup
+  }
 }
 
 export async function saveKeyToFile(k: string): Promise<void> {

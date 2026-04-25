@@ -109,6 +109,9 @@ public final class PlayerSession {
                 if (menu != null) menu.scheduleRefresh();
             }
             case "keyOk" -> {
+                // Key accepted in sidecar; wait for keyVerified (Cursor /v0/me) + disk save.
+            }
+            case "keyVerified" -> {
                 finishApiKeyValidation();
                 sidecarKeyConfigured = true;
                 player.sendMessage("§aCursorcraft: API key saved on agent.");

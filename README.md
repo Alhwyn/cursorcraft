@@ -34,7 +34,7 @@ Pick one:
 
    Set `CURSOR_API_KEY=...` (see [Cursor API / CLI auth](https://cursor.com/docs/cli/reference/authentication)).
 
-2. **In-game:** open Cursorcraft (`**` grave key by default), use **Connect** and paste the key — the sidecar saves it to **`~/.config/cursorcraft/apikey`** after validation.
+2. **In-game:** open Cursorcraft (`**` grave key by default), use **Connect** and paste the key — the sidecar validates with Cursor (`/v0/me`) first, then saves to **`~/.config/cursorcraft/apikey`**. The UI now waits for a terminal **success (`keyOk`)** or **error** and times out with a clear message instead of staying on “Sending to sidecar…”.
 
 3. **Manual file:** put the raw key in `~/.config/cursorcraft/apikey` (same as in-game).
 
